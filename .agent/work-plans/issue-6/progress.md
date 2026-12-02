@@ -383,3 +383,27 @@ Commits: `32b1ebd` hang guard, `a73a817` regression tests (red on the unfixed co
 - **Open:**
   - The hang guard's faulthandler watchdog thread makes Python 3.12 warn "multi-threaded, use of fork() may lead to deadlocks" 16 times in `test_flake8.py` (flake8 forks workers). The warnings go away with `--noconftest`, and all tests pass. How to handle it is open (leave it, skip the guard for the lint tests, or something else).
   - Scratch files were removed.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-02 09:37 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: changes-requested
+
+**Branch**: feature/issue-6 at `1407892`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: 200+ changed lines)
+**Must-fix**: 1 | **Suggestions**: 5
+**Round**: 1 | **Ship**: continue — round 1: 1 must-fix; first round always re-reviews after fixes
+
+Verified: `cd <package worktree> && timeout -k 10 300 ./test.sh --parallel-workers 1` gave rc 0, "Summary: 27 tests, 0 errors, 0 failures, 0 skipped" (16 fork warnings in test_flake8). Must-fix 1 reproduced with a counting OnShutdown handler: branch 2 calls per run in 10 of 10 runs, origin/jazzy 1 in 10 of 10. launch_manager_proto (manager.py) read: unaffected (its `_GroupSession` keeps proc_info empty, so the context exit never calls shutdown()).
+
+Cross-model: Gemini ran (EXIT=0), 6 suggestions, of substance (two kept, one merged). Codex ran (EXIT=0), short but substantive, 2 findings, both real (one kept as must-fix, one downgraded to a suggestion). Claude adversarial ran: 6 suggestions, one false positive, one merged.
+
+### Findings
+- [ ] (must-fix) Duplicate Shutdown events: `_emit_shutdown` guards only on `context.is_shutdown`, which flips when the event is processed, so the README's on_ready pattern (callback shutdown() + `_run_callback` finally) runs user OnShutdown handlers twice every run (base: once); "idempotent" does not hold. Fix direction open (per-session flag vs service-level check); add an OnShutdown-count test — `ros2launch_session/launch_session.py:346`
+- [ ] (suggestion) Re-run of the same LaunchService: upstream never resets `context.is_shutdown`, so a session's shutdown() is a silent no-op there and the stale-callback identity check does not hold; narrow, because upstream also blocks process starts on a re-run (execute_local.py:660). Document one run per service or track per-run state — `ros2launch_session/launch_session.py:344`
+- [ ] (suggestion) Hang guard fork warnings: not a real deadlock risk (the watchdog C thread holds nothing a forked child needs; the child has no watchdog; checked by experiment); smallest handling is to skip arming the guard for `linter`-marked tests, or a docstring sentence — `test/conftest.py:64`
+- [ ] (suggestion) `_run_service_with_worker`: a worker error before the service is stopped leaves `ls.run()` blocked until the guard kills pytest, hiding the error; add a fallback shutdown in `target()`'s except — `test/test_launch_session.py:46`
+- [ ] (suggestion) `timeout=_SHUTDOWN_WAIT` is bound at def time, so overriding the class constant does not change the default though the comment implies it — `ros2launch_session/launch_session.py:86`
+- [ ] (suggestion) README: context exit calls shutdown() only if the session started a process (line 103 says "any processes still running"); the "following ls.shutdown() returns without waiting" claim holds only then — `README.md:103`
