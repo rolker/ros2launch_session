@@ -100,12 +100,18 @@ threading.Thread(target=worker, daemon=True).start()
 ls.run(shutdown_when_idle=False)
 ```
 
-On context exit, any processes still running are shut down automatically.
+On context exit, if the session started a process, the session's
+`shutdown()` is called. That shuts down the whole service, not only this
+session's processes. If the session started no process, the context exit
+calls nothing.
 
-In this mode `shutdown()` (also the one the context exit calls) waits until
-the service has taken the shutdown, at most `timeout` seconds (default 5),
-so the `ls.shutdown()` that follows in the example returns without waiting
-on the loop. If the limit expires (the service's loop is blocked), it logs a
+In this mode `shutdown()` waits until the service has taken the shutdown,
+at most `timeout` seconds (default 5), so an `ls.shutdown()` after it, from
+the same thread, returns without waiting on the loop. In the example that
+holds when the context exit called `shutdown()`, that is when the session
+started a process (`wait_for_startup()` raises otherwise, and `ls.shutdown()`
+is not reached). Where a session may have started nothing, call
+`session.shutdown()` yourself before `ls.shutdown()`. If the limit expires (the service's loop is blocked), it logs a
 warning and returns; unlike the `wait_for_*` methods it does not raise.
 Called on the service's own loop thread (from an event handler or an
 `OpaqueFunction`), it does not wait. If the service is not running, it does

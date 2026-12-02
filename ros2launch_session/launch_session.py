@@ -448,9 +448,11 @@ class LaunchSession:
         the session is yielded for interaction.
 
         On context exit, calls ``shutdown()`` (with its default ``timeout``) if
-        the session started any process. Off the loop thread that waits until
-        the service has taken the shutdown, so a following
-        ``launch_service.shutdown()`` is safe.
+        the session started any process; that shuts down the whole service.
+        When it is called off the loop thread it waits until the service has
+        taken the shutdown, so a following ``launch_service.shutdown()`` is
+        safe. If the session started no process, nothing is called; call
+        ``session.shutdown()`` yourself before ``launch_service.shutdown()``.
 
         Use a service for one run only (see ``shutdown()``): upstream never
         resets ``context.is_shutdown``, so on a second run of the same service
