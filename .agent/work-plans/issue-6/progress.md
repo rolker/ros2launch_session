@@ -68,3 +68,11 @@ Read from the installed launch (jazzy, `launch_service.py`), not run:
 The Issue Review found the issue well-scoped and in the right repository, with five open actions. All five are how the fix is done, and three are the issue's own open questions. One goes a little past the issue's text: `LaunchService.shutdown()` does nothing when the service has not started, so a `shutdown()` from the callback thread before the loop starts is lost and `run(shutdown_when_idle=False)` could hang the same way. The host reads that as the same defect (run() not returning after the callback asked for shutdown) and leaves it to the plan; it is listed for the owner's veto in the hand-back.
 
 Note: the Issue Review entry's `**When**` (12:00 -05:00) is ahead of the host clock, which read 08:26 -05:00 when it returned.
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-12-02 08:28 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-6/plan.md` at `c4900fdbe16ee19393078faa5fe81b5bc1674058`
+
+Hang guard first (faulthandler fixture, no new dependency), then a looped reproduction with stack dump recorded on the issue before any fix, with a stated fallback if it does not reproduce. Fix: `shutdown()` before start is remembered and shutdown is serialised against idle shutdown; regression tests loop both `shutdown_when_idle` values; every test command bounded by `timeout -k 10`.
