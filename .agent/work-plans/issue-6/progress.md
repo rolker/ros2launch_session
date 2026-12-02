@@ -582,3 +582,22 @@ Cross-model: Gemini skipped by the host: one README sentence; the cross-model co
 
 ### Findings
 - [ ] No issues found. LGTM.
+
+## Integrated Review
+**Status**: complete
+**When**: 2026-12-02 10:05 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Dispatch**: resumed (agent aa0e262e19bddf77d, resume 1 of 3)
+**Reviews-read**: none
+
+**PR**: #7 at `d99b6aa`
+**Sources**: 1 (Local Review @ `b21e567` (covers `d99b6aa` via bookkeeping); no GitHub reviews, conversation comments or CI checks at the pushed head `b21e567`)
+**Cross-source confirmations**: 0
+**CI**: none
+
+Second triage round. The PR still has no reviews or comments, and the repository has no `.github/workflows`, so no check runs. The one finding the previous Integrated Review (at `5162d71`) left open, the round-3 pre-push suggestion at `README.md:115`, was fixed in `87ed635`. I checked it: the README now reads "If `wait_for_startup()` raises and no process of the session started, the context exit calls nothing", which matches `from_service()`'s exit (`ros2launch_session/launch_session.py:488-490`), where `shutdown()` is called only when `process_names()` is non-empty. The PR-mode Local Review at `b21e567` approved with 0 must-fix and 0 suggestions. The `sources` helper lists the pre-push entry at `c8c488d` as stale (README changed since); its only open finding is the one closed here.
+
+### Findings
+- [x] (suggestion, Local Review (Pre-Push) @ `c8c488d`) README raise-path condition: closed in `87ed635`, verified against the code — `README.md:115`
+
+### False positives
