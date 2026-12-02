@@ -539,3 +539,13 @@ The PR has no reviews or comments, and the repository has no `.github/workflows`
 - [ ] (suggestion, Local Review (Pre-Push) @ `c8c488d`, covers `5162d71` via bookkeeping) README says "If `wait_for_startup()` raises, the session started nothing"; the context exit checks every recorded process, so this holds only for the example's one process. Reword to "if `wait_for_startup()` raises and no process of the session started" — `README.md:115`
 
 ### False positives
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 10:03 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: host (one valid suggestion is open, a one-sentence README correction; fixing it now costs less than carrying it to the merge question)
+**After**: findings
+**Decision**: address
+
+The Integrated Review for pull request 7 has one open finding, a suggestion: `README.md:115` says "If `wait_for_startup()` raises, the session started nothing", which holds only for the example's single process. The context exit calls `session.shutdown()` if any process of the session started. Fix: "if `wait_for_startup()` raises and no process of the session started". CI: none (the repository has no workflow). Reviews-read: none.
