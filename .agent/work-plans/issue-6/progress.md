@@ -338,3 +338,48 @@ The revision carries out both owner directions, and the points the owner left to
 The third Plan Review (plan c955b70) found the plan ready and all six findings of the second review answered. It checked the borrowed-mode wait by experiment: in 258 iterations a late `ls.shutdown()` never waited on the loop. Its findings F1 (the stuck-loop test must block the loop after `from_service` returns and assert the expiry), F2 (add the closed-loop test or drop the claim) and F3 (document `timeout=`) are quoted into the implement handoff.
 
 The review asked that the owner confirm the public `timeout=` keyword. The host reads that as how a behaviour he chose works (its limit and default) and keeps the keyword: keyword-only, seconds, default 5, borrowed mode only, 0 meaning no wait, a negative or non-numeric value refused. It is listed for his veto in the hand-back; undoing it before merge is a small code change.
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-02 09:29 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Branch**: feature/issue-6 at `161ef1e`
+
+Commits: `32b1ebd` hang guard, `a73a817` regression tests (red on the unfixed code), `161ef1e` fix and docs.
+
+- **Step 1, hang guard** (`test/conftest.py`, new): autouse `faulthandler.dump_traceback_later(limit, exit=True)` writing to a copy of the real stderr taken with pytest's capture suspended; 30 s default, `@pytest.mark.hang_limit(s)` registered. Shown with a temporary deliberately hung test (`hang_limit(3)`, removed): `timeout -k 10 60 python3 -m pytest -q <tmp test> 2>file` gave rc 1 after 4 s, and the stack in the file named the test's line.
+- **Step 2, reproduction** (unfixed code at `32b1ebd`): `test_echo_and_shutdown` once per fresh process with a 12 s faulthandler dump, each `timeout -k 5 20`, stop at 3 hangs or 20 runs, script `timeout -k 10 300`. Result: 6 runs, 3 passed, 3 hung (runs 3, 5, 6). All three had the issue's two-thread stack: callback thread in `LaunchService.shutdown` (launch_service.py:430 → 411 → 118 `future.result()`), main thread in `_prepare_run_loop` finally (:223). Posted as one signed comment: https://github.com/rolker/ros2launch_session/issues/6#issuecomment-7348263729
+- **Step 3, regression tests** (`test/test_launch_session.py`). Each was run alone against the unfixed code: `timeout -k 10 120 python3 -m pytest -q -p no:cacheprovider test/test_launch_session.py::<test>`.
+  - Failed through the guard: `test_shutdown_before_run_ends_run[False]` and `[True]` (rc 1, 21 s each); `test_many_short_sessions` (rc 1, 91 s; the issue's deadlock stack, 1 run of the "up to 3"); `test_borrowed_shutdown_on_loop_thread` (rc 1, 21 s).
+  - Failed outright: `test_borrowed_shutdown_stuck_loop_expires` (TypeError: no `timeout=`), `test_borrowed_shutdown_on_closed_loop` (AttributeError), `test_shutdown_timeout_refused` ("3 failed, 3 passed").
+  - Passed already: `test_shutdown_is_idempotent`, `test_from_service_readme_pattern_repeated`, `test_borrowed_shutdown_service_not_running`, `test_borrowed_session_with_asyncio_run`, `test_subclass_with_own_wrapper`.
+  - The first version of `test_subclass_with_own_wrapper` also hung on the unfixed code, but for a test-design reason: its worker shut down before the service loop had started, which is upstream's silent no-op. It now waits on an `OpaqueFunction` in its description and then passed 3 of 3 on the unfixed code.
+- **F1 (stuck loop):** the loop is blocked after `from_service` returns with `ls.event_loop.call_soon_threadsafe(time.sleep, 2.0)`. The test asserts 0.3 ≤ elapsed < 1.5 and that the warning was logged. launch's loggers have `propagate=False`, so the test attaches caplog's handler to the `ros2launch_session` logger directly.
+- **F2 (closed loop):** `test_borrowed_shutdown_on_closed_loop` covers the `RuntimeError` branch deterministically (a stand-in service whose `event_loop` is a closed loop). `test_borrowed_session_with_asyncio_run` covers a caller that runs the service under `asyncio.run()`, which closes the loop. That test restores the main thread's loop afterwards for later tests. A real service does not hit the `RuntimeError` branch deterministically, because `event_loop` is reset before `asyncio.run` closes the loop.
+- **README pattern vs a fully non-blocking variant:** the borrowed wait was temporarily skipped (edit, run, restore; the restore was checked). `test_from_service_readme_pattern_repeated` then hung 3 of 3 (`timeout -k 10 120` each, guard at 90 s), all with the deadlock stack (launch_service.py:118 and :223).
+- **Step 4, fix** (`launch_session.py`): `shutdown()` no longer calls `LaunchService.shutdown()`.
+  - It schedules `_emit_shutdown` with `call_soon_threadsafe`. On the loop thread, `_emit_shutdown` checks that `event_loop is loop` and the service is not already shutting down, then calls `context.emit_event_sync(Shutdown)`.
+  - Owned mode returns at once. A request before the loop starts is remembered under `_shutdown_lock` (flags only) and emitted by a start-hook `OpaqueFunction` that `run()` includes ahead of the description, as an `EmitEvent`.
+  - Borrowed mode, off the loop thread, polls without any lock (2 ms) until `context.is_shutdown` is true or the run has ended, up to `timeout`; on expiry it logs a warning and returns. On the loop thread it emits directly.
+  - `timeout` is keyword-only, default 5 s, `0` means no wait. Negative or non-finite values raise ValueError; non-numbers and bool raise TypeError. Non-finite was added to the host's "negative or non-numeric" so the wait can never become unbounded. Owned mode ignores `timeout` after validating it.
+  - `_create_borrowed` sets the new state. The `_wrap_launch_description` signature is unchanged.
+- **Step 5, docs:** the `run()`, `shutdown()` and `from_service()` docstrings and the README now cover:
+  - the API row `shutdown(*, timeout=5.0)`;
+  - owned mode returns before the shutdown is processed;
+  - a shutdown before start: processes may start briefly and are then stopped;
+  - the borrowed wait, and that on expiry it warns and does not raise (unlike `wait_for_*`);
+  - the loop-thread case and the not-running case;
+  - an asyncio-loop caller is blocked during the wait;
+  - the upstream hazard a bare cross-thread `LaunchService.shutdown()` keeps.
+  The borrowed README example is unchanged.
+- **Step 6, verification** (fixed code):
+  - `cd <package worktree> && timeout -k 10 300 ./test.sh --parallel-workers 1`: rc 0 in 6 s, "Summary: 27 tests, 0 errors, 0 failures, 0 skipped" (24 session tests plus copyright, flake8, pep257).
+  - `timeout -k 10 120 python3 -m pytest -q -p no:cacheprovider test/test_launch_session.py`: "24 passed" in 8 runs (about 2.3 s each).
+  - The step 2 script against `161ef1e`, same bounds: "TOTAL runs=20 passes=20 hangs=0 other=0".
+- **How the package worktree's scripts behaved** (first run on this machine):
+  - `timeout -k 10 600 ./build.sh --parallel-workers 1`: rc 0, built the one package (symlink install, `--allow-overriding ros2launch_session`) in 3.6 s. The log confirms `parallel_workers=1`, so extra arguments reach colcon even though they follow `--cmake-args`. Only a setuptools "Unbuilt egg for pytest-repeat" warning on stderr.
+  - `./test.sh` also worked as written, taking `--parallel-workers 1` through to `colcon test`.
+  - Neither script needed a repair or a fallback.
+- **Open:**
+  - The hang guard's faulthandler watchdog thread makes Python 3.12 warn "multi-threaded, use of fork() may lead to deadlocks" 16 times in `test_flake8.py` (flake8 forks workers). The warnings go away with `--noconftest`, and all tests pass. How to handle it is open (leave it, skip the guard for the lint tests, or something else).
+  - Scratch files were removed.
