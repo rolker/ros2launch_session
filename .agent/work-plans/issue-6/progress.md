@@ -487,3 +487,25 @@ Cross-model: Gemini ran (EXIT=0), 6 suggestions, of substance (one merged into s
   - `test_readme_on_ready_pattern_shuts_down_once` (80 s per run): "TOTAL runs=10 passes=10 hangs=0 other=0"
   - `test_borrowed_sessions_shut_down_once` (40 s per run): "TOTAL runs=10 passes=10 hangs=0 other=0"
 - `ament_flake8` and `ament_pep257` on the changed code: "No problems found". The repository has no pre-commit config or git hooks, so the commits ran none and none were bypassed. Scratch files were removed.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-02 10:00 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+**Dispatch**: resumed (agent a4a6c850b3ea79689, resume 2 of 3)
+
+**Branch**: feature/issue-6 at `c8c488d`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: round 3 convergence check per handoff)
+**Must-fix**: 0 | **Suggestions**: 1
+**Round**: 3 | **Ship**: recommended — no must-fix findings; remaining suggestions can be applied or tracked
+
+Scope: the round 2 findings and the fix diff since `f1b9dcc` (`f305780`, `5a1cca9`, `507c8f5`). Verified: `cd <package worktree> && timeout -k 10 300 ./test.sh --parallel-workers 1`: rc 0, "Summary: 29 tests, 0 errors, 0 failures, 0 skipped". A fresh narrow Claude adversarial pass (read only, checked against launch 3.4.13) agrees: the narrowed docstring and the dedup comment are accurate, marking after `emit_event_sync` is the safer order, the test still exercises the README pattern, and the bare `ls.shutdown()` in the example's `finally` is safe with `shutdown_when_idle=False` unless SIGINT or a loop exception is stopping the service, as the README says.
+
+Round 2 findings: all three closed (run-once promise limited to the sessions' own calls with the upstream paths named; dedup comment corrected and `.add()` after the emit; README example with try/finally, long line re-wrapped, test mirrors it).
+
+Cross-model: Gemini skipped (round-3 convergence check, per handoff). Codex skipped (round-3 convergence check, per handoff). Claude adversarial ran (narrow, fix diff only): 1 suggestion, merged below.
+
+### Findings
+- [ ] (suggestion) "If `wait_for_startup()` raises, the session started nothing" holds for the example's one process only; the context exit checks every recorded process, so with several processes (or a misspelled name) it does call shutdown(). Say "if … raises and no process of the session started" — `README.md:115`
