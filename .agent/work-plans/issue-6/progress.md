@@ -536,7 +536,7 @@ Outside reviewers: Gemini ran in rounds 1 and 2 (suggestions only); Codex ran in
 The PR has no reviews or comments, and the repository has no `.github/workflows`, so no check runs on the head. The only open finding is the round-3 pre-push review's suggestion. Checked against the code: `from_service()`'s context exit (`ros2launch_session/launch_session.py:487-490`) calls `session.shutdown()` when `session._proc_info.process_names()` is non-empty, i.e. when any process of the session started, not only the one passed to `wait_for_startup()`. So "If `wait_for_startup()` raises, the session started nothing" is true for the example's single process but not in general (several processes, or a misspelled name passed to `wait_for_startup()`). Valid; documentation accuracy, not a must-fix.
 
 ### Findings
-- [ ] (suggestion, Local Review (Pre-Push) @ `c8c488d`, covers `5162d71` via bookkeeping) README says "If `wait_for_startup()` raises, the session started nothing"; the context exit checks every recorded process, so this holds only for the example's one process. Reword to "if `wait_for_startup()` raises and no process of the session started" — `README.md:115`
+- [x] (suggestion, Local Review (Pre-Push) @ `c8c488d`, covers `5162d71` via bookkeeping) README says "If `wait_for_startup()` raises, the session started nothing"; the context exit checks every recorded process, so this holds only for the example's one process. Reword to "if `wait_for_startup()` raises and no process of the session started" — `README.md:115`
 
 ### False positives
 

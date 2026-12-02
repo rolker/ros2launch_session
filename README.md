@@ -112,9 +112,9 @@ In this mode `shutdown()` waits until the service has taken the shutdown,
 at most `timeout` seconds (default 5), so an `ls.shutdown()` after it, from
 the same thread, returns without waiting on the loop. In the example that
 holds when the context exit called `shutdown()`, that is when the session
-started a process. If `wait_for_startup()` raises, the session started
-nothing and the context exit calls nothing; the `finally` still stops the
-service, with a bare `ls.shutdown()`. Unless something else (SIGINT, an
+started a process. If `wait_for_startup()` raises and no process of the
+session started, the context exit calls nothing; the `finally` still stops
+the service, with a bare `ls.shutdown()`. Unless something else (SIGINT, an
 exception in the launch loop) is stopping the service at that moment, that
 call does not meet the hazard described below. Where that matters, call
 `session.shutdown()` yourself before `ls.shutdown()`. If the limit expires
