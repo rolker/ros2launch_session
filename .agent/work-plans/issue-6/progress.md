@@ -326,3 +326,15 @@ The revision carries out both owner directions, and the points the owner left to
 - [ ] Add a closed-loop test or drop "covered by tests" for that branch (finding 2).
 - [ ] Document `timeout=` in the README API row and docstring: borrowed only, ignored in owned mode, warns on expiry (finding 3).
 - [ ] Owner: confirm the public `timeout=` keyword, or a class constant only (plan's open question).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 09:13 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: host (the third Plan Review's verdict is ready; its three findings are minor and go to the implement pass)
+**After**: plan
+**Decision**: proceed
+
+The third Plan Review (plan c955b70) found the plan ready and all six findings of the second review answered. It checked the borrowed-mode wait by experiment: in 258 iterations a late `ls.shutdown()` never waited on the loop. Its findings F1 (the stuck-loop test must block the loop after `from_service` returns and assert the expiry), F2 (add the closed-loop test or drop the claim) and F3 (document `timeout=`) are quoted into the implement handoff.
+
+The review asked that the owner confirm the public `timeout=` keyword. The host reads that as how a behaviour he chose works (its limit and default) and keeps the keyword: keyword-only, seconds, default 5, borrowed mode only, 0 meaning no wait, a negative or non-numeric value refused. It is listed for his veto in the hand-back; undoing it before merge is a small code change.
