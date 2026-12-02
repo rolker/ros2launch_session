@@ -509,3 +509,15 @@ Cross-model: Gemini skipped (round-3 convergence check, per handoff). Codex skip
 
 ### Findings
 - [ ] (suggestion) "If `wait_for_startup()` raises, the session started nothing" holds for the example's one process only; the context exit checks every recorded process, so with several processes (or a misspelled name) it does call shutdown(). Say "if … raises and no process of the session started" — `README.md:115`
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 10:00 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: host (round 3 of the pre-push review approved the branch with 0 must-fix)
+**After**: publish
+**Decision**: publish
+
+Three pre-push review rounds: round 1 found 1 must-fix (duplicate Shutdown events) and 5 suggestions, all fixed; round 2 found 1 must-fix (a docstring promise) and 2 suggestions, all fixed; round 3, a narrow convergence check, approved with 1 suggestion left open (`README.md:115`: "If `wait_for_startup()` raises, the session started nothing" holds for the example's single process, not in general). The last full test run at the reviewed head reported "Summary: 29 tests, 0 errors, 0 failures, 0 skipped". This is a project issue, so the host runs no full pre-commit pass; the repository has no pre-commit configuration.
+
+Outside reviewers: Gemini ran in rounds 1 and 2 (suggestions only); Codex ran in rounds 1 and 2 and found both must-fixes; both were skipped in round 3 (convergence check).
