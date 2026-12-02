@@ -136,3 +136,18 @@ The plan's structure (guard first, reproduce before fixing, bounded commands, an
 - [ ] If a start-time remembered shutdown stays: emit the `Shutdown` event from the loop instead of calling `LaunchService.shutdown()` there; say where the start hook lives and what borrowed mode gets (finding 4).
 - [ ] Make the before-start test deterministic, and run every regression test against the unfixed code, bounded (finding 5).
 - [ ] Make the README update definite (finding 6).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 08:39 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: revise
+
+The Plan Review's verdict was needs-work: the hang reproduces (about 1 run in 5) and its stack is a deadlock inside `LaunchService.shutdown()` that the plan's fix would not prevent. The host put the fix direction to the owner in a dialog with the symptom, cause and evidence. His answers:
+
+- Q1, "Which fix direction should the revised plan take?": "Non-blocking request (Recommended)". The option read: our shutdown() hands the Shutdown event to the event loop without waiting and without the service lock; if the loop is already gone it does nothing. Covers run() and borrowed mode. shutdown() then returns before the event is processed, which the README must say. Not yet checked in code; the revised plan and its review check it.
+- Q2, "Should I look for an existing ros2/launch issue and, if there is none, draft a report for you to file?": "Search only". The option read: check whether upstream already knows, and tell you. No draft.
+
+The plan goes back to plan-task with the review's findings 1 to 7 and this direction.
