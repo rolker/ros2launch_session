@@ -159,3 +159,74 @@ The plan goes back to plan-task with the review's findings 1 to 7 and this direc
 **Plan**: `.agent/work-plans/issue-6/plan.md` at `c96701b`
 
 Revision after plan review (findings 1-7) and the owner's "non-blocking request" direction. `LaunchSession.shutdown()` no longer calls `LaunchService.shutdown()`/`emit_event()`: it hands `emit_event_sync(Shutdown)` to the loop via `call_soon_threadsafe` (public API only; checked in launch 3.4.13), a request before start is remembered under a session lock and emitted by a start-hook OpaqueFunction as an EmitEvent, and borrowed mode gets the direct hand-over. Hang guard dumps to a dup of the real stderr with exit=True (proved by a deliberately hung test); short bounded reproduction recorded on the issue; regression tests shown failing on unfixed code first; README line 104 updated definitely.
+
+## Plan Review
+**Status**: complete
+**When**: 2026-12-02 08:50 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: needs-work
+
+**Issue**: #6 — test_echo_and_shutdown can hang forever: LaunchSession.run() does not return after a short-lived process exits
+**Plan**: `.agent/work-plans/issue-6/plan.md` at `c96701b`
+**Branch**: `feature/issue-6`
+**Serves**: none (project has no goals or design document written down)
+
+Checked by running, not only reading: a scratch prototype of the plan's design (a `LaunchSession` subclass with the lock, flags, start hook, `call_soon_threadsafe` hand-over and loop-side `_emit_shutdown`, exactly as the Design section describes) against the installed jazzy launch 3.4.13, every run bounded. Nothing in the repository was changed; the scratch files are removed.
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | One code file, a new conftest, tests, README. Single PR. |
+| Issue alignment | Good | The hand-over closes the reported deadlock: 0 hangs in 900 echo sessions over 3 processes and in 30 fresh processes of 5 sessions each. The unfixed code in the same harness hung in most processes, usually at the first or second session, with the issue's two-thread stack. |
+| File targeting | Good | Right files. `test/test_launch_session.py` also holds `test_from_service`, which the change breaks (finding 1). |
+| Consequences | Concern | A non-blocking `session.shutdown()` followed by the caller's own `LaunchService.shutdown()`, which is the README's borrowed-mode example and the existing `test_from_service`, now deadlocks almost every time (finding 1). |
+| Principle alignment | Needs work | Test what breaks: the before-start test asserts something the design does not deliver (finding 2). Verify before claiming: the colcon outcome and the loop test's miss rate are stated wrongly (findings 3, 4). |
+| ADR compliance | Good | No ADR triggered; no new dependency. |
+| ROS conventions | Good | Uses launch's public `event_loop`, `context`, `emit_event_sync`, `Shutdown`, `OpaqueFunction`, `EmitEvent`. No topics, QoS or parameters. |
+
+### Claims checked against the installed code
+
+- `LaunchService.event_loop` is a plain attribute read with no lock (launch_service.py:441-444); it is the running loop while `run()` runs and `None` after. Confirmed.
+- `call_soon_threadsafe(_emit_shutdown)` plus `context.emit_event_sync(Shutdown)` on the loop thread ends a running service: `sleep 60` with `shutdown_when_idle=False` got SIGINT and `run()` returned with rc 0 within milliseconds; the `shutdown()` call itself took 0.015-0.3 ms. Same in borrowed mode (service on the main thread, session on a worker). Confirmed, and it cannot block the caller.
+- A callback that lands after the loop went idle stays queued on osrf_pycommon's reused default loop and runs at the start of the next `run()` of any service in the process. The identity check turns it into a no-op (seen 17 times across the loop runs, never harmful). On a closed loop `call_soon_threadsafe` raises `RuntimeError: Event loop is closed`. Confirmed. A later run of the same service would pass the identity check, but `context.is_shutdown` is never reset in 3.4.13, so a re-run service is unusable anyway; no action needed.
+- Two quick `shutdown()` calls can queue two `Shutdown` events, because `is_shutdown` only flips when the first is processed. Seen once; harmless (rc 0).
+- The start hook (`OpaqueFunction` first, returning `[EmitEvent(Shutdown)]`) makes `run()` return promptly for a request made before start, with `shutdown_when_idle` both True and False. Confirmed, but the process still starts (finding 2).
+- Borrowed mode: 10 of 10 runs ended through the hand-over alone; on a service that is not running `shutdown()` returns at once and does nothing. Confirmed, but see finding 1 for what happens when the caller also calls `ls.shutdown()`.
+- Hang guard: `capman.global_and_fixture_disabled()` + `os.dup(2)` in a session fixture, `dump_traceback_later(limit, exit=True, file=fd)` in an autouse fixture, `hang_limit` marker registered. With pytest 7.4.4 fd capture, a deliberately hung test's stacks (naming the test's file and line) reached the real stderr and pytest exited rc 1. Confirmed.
+
+### Findings
+
+1. **[Consequences, Concern]** The planned design turns the README's borrowed-mode example and the existing `test_from_service` into the original deadlock. Both do `with LaunchSession.from_service(ls, ld)` on a worker, whose exit calls `session.shutdown()`, and then call `ls.shutdown()` from the same worker, with the main thread in `ls.run(shutdown_when_idle=False)`.
+   - Today `session.shutdown()` is synchronous, so `LaunchService.__shutting_down` is already True when `ls.shutdown()` runs, and that call does nothing.
+   - With the hand-over, `__shutting_down` is still False at that moment. `ls.shutdown()` takes `__loop_from_run_thread_lock` and blocks in `emit_event` → `future.result()`. Meanwhile the loop processes our `Shutdown`, finds itself idle, leaves the loop and waits for the same lock in `_prepare_run_loop`'s `finally`.
+   - Evidence: this pattern with the prototype hung in 10 of 10 fresh processes, within the first two iterations, with the same two stacks as the issue (launch_service.py:118/411/430 on the worker, :223/276/383 on the main thread). The current code ran the same pattern 500 of 500 times without a hang.
+   - The plan's step 6 `./test.sh` would hit this through the guard, but the plan needs to say how it is handled. Fix directions are open questions for the owner, not prescribed here: change the README example and test so they no longer call `ls.shutdown()` after the session and say why in the README; make a borrowed `shutdown()` called off the loop thread wait, bounded, until the service reports shutting down; or something else. Users' code written from the README will have the same pattern.
+2. **[Test what breaks, Needs work]** A request made before start does not stop the process starting. The hook's `EmitEvent` only queues the `Shutdown`; the rest of the description, including `ExecuteProcess.execute()`, is visited in the same pass before that event is processed, so `context.is_shutdown` is still False when ExecuteProcess checks it (execute_local.py:660). Observed: `started=['sleep-1']` for both `shutdown_when_idle` values; the sleep was then SIGINTed and `run()` returned in milliseconds with rc 0. The Design section's "a request before start means no process starts" is wrong, and step 3's second test ("`sleep` never started") would fail on the fixed code. Either the test asserts prompt return plus the process being stopped, or the plan finds a way to keep processes from starting; which one is the owner's call.
+3. **[Verify before claiming, Minor]** What colcon records after a guard exit, checked with `colcon test` on a scratch copy of the package plus a deliberately hung test. colcon writes a placeholder `build/<pkg>/pytest.xml` before running pytest, and it survives. pytest's exit code 1 equals `ExitCode.TESTS_FAILED`, so colcon reports "Finished <<< ros2launch_session [ with test failures ]" and `colcon test --return-code-on-test-failure` exits 1. `colcon test-result` shows one error, `pytest.missing_result` ("The test invocation failed without generating a result file"), not the hung test's name. The stacks are in `log/latest_test/ros2launch_session/stderr.log` and `stdout_stderr.log`. Tests after the hung one do not run. The plan's "no junit XML for that package (a failed package, not a hung one)" should say this instead.
+4. **[Test what breaks, Minor]**
+   - The "20 runs miss with p ~0.01" for the deadlock loop test is not supported. The unfixed rate per session varies a lot between processes: most processes hung at their first or second session, one ran 171 before hanging. In-process sessions do not follow the per-pytest-run 20 % figure. Keep "run it up to 3 times against the unfixed code and report", and drop the number.
+   - The borrowed test reads "`from_service` on a service running on a thread". `LaunchService.run()` raises unless called on the main thread, so the service runs on the main thread and the session on a worker, as in `test_from_service`. If that test keeps the trailing `ls.shutdown()`, it hits finding 1.
+5. **[Plan text, Minor]** Step 4 ends in a broken fragment: "race by leaving `_run_callback` as is (it now cannot block)." Restore the sentence.
+6. **[Consequences, Minor; read, not run]** `from_service` enters through `launch_service.emit_event(IncludeLaunchDescription)` from the caller's thread. That waits on `future.result()` outside the lock (ros2/launch#369) but with no bound. If a borrowed service with `shutdown_when_idle=True` leaves its loop between scheduling and running the coroutine, the caller waits forever. The owner's direction says the fix covers borrowed mode. The plan should say this entry path is left as it is (out of scope, unchanged) or include it.
+
+### Status of the first review's findings
+
+- **1 (deadlock inside `LaunchService.shutdown()`)**: answered. The design never calls it, and the prototype closes the deadlock. Recording the stack on the issue is planned in step 2 (not yet posted). The new finding 1 is the same deadlock reached through the caller's own `ls.shutdown()`.
+- **2 (unbounded reproduction loop)**: answered. 20 s per run, stop after 3 hangs or 20 runs, 300 s in total.
+- **3 (hang guard loses its stacks)**: answered and verified working. Only the colcon description is off (finding 3).
+- **4 (OpaqueFunction coroutine, start hook location, borrowed mode)**: answered. The hook returns an `EmitEvent` action, lives in owned mode only, and borrowed mode is in scope. The new claim that no process starts is wrong (finding 2).
+- **5 (non-deterministic before-start test, unfixed runs, idle-check claim)**: answered. The deterministic main-thread variant is there, every test runs against the unfixed code first, and the "idle check is missed" claim is gone.
+- **6 (README update definite)**: answered for line 104 and the shutdown paragraphs. The README example itself now needs attention (finding 1).
+- **7 (prior art)**: answered. `faulthandler_timeout` and `pytest-timeout` are weighed correctly, and the upstream search was done by the host.
+
+### Summary
+
+The hand-over works as designed: it ends a running service without blocking the caller, late callbacks are harmless, and the reported deadlock is gone in every run here. The hang guard works too. The plan is not ready, because the non-blocking `shutdown()` makes the README's borrowed-mode example and the existing `test_from_service` deadlock almost every time, and the before-start test asserts something the design does not deliver.
+
+### Recommended Actions
+
+- [ ] Put finding 1 to the owner with the evidence, decide how the README example, `test_from_service` and users' `ls.shutdown()` after a session are handled, and add a test of that pattern.
+- [ ] Correct the before-start claim and test (finding 2): processes start and are then stopped, unless the plan finds and checks a way to stop them starting.
+- [ ] Correct the colcon outcome in step 1 (finding 3), drop the p ~0.01 figure and fix the borrowed test's wording (finding 4), and repair step 4's text (finding 5).
+- [ ] Say whether `from_service`'s blocking `emit_event` entry is in scope (finding 6).
