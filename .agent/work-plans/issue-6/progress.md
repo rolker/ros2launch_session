@@ -247,3 +247,11 @@ Host decisions on the other findings, listed for the owner's veto in the hand-ba
 - Finding 2: the before-start test asserts that `run()` returns promptly and the process is stopped, not that it never starts; the docs say a process may start briefly. Keeping processes from starting is not attempted.
 - Finding 6: the unbounded wait in `from_service`'s entry call is left as it is and named in the plan as out of scope.
 - Findings 3, 4 and 5: corrected as the review says.
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-12-02 09:01 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-6/plan.md` at `c955b70`
+
+Second revision, answering plan review 2 (findings 1-6). Borrowed `shutdown()` called off the loop thread hands the Shutdown over, then polls lock-free (2 ms, 5 s limit, never raises) until `context.is_shutdown` or the run ended, so a following `ls.shutdown()` hits `_shutdown`'s `if not self.__shutting_down` guard and does not wait on the loop; on the loop thread it emits directly without waiting. Owned mode stays non-blocking. Start hook goes in `run()`, not in `_wrap_launch_description` (launch_manager_proto's `_GroupSession` overrides that signature; it stays working, no change there). Before-start test asserts prompt return and stopped process, not "never started". `from_service` entry wait named out of scope. Colcon outcome, p ~0.01 figure, borrowed test threads and step 4 sentence corrected. New README-pattern test. Prototype run: fully non-blocking 0 of 6 processes completed (all hit 40 s bound), bounded wait 6 of 6; loop-thread self-call and closed-loop branches only read.
