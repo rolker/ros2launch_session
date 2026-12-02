@@ -255,3 +255,74 @@ Host decisions on the other findings, listed for the owner's veto in the hand-ba
 **Plan**: `.agent/work-plans/issue-6/plan.md` at `c955b70`
 
 Second revision, answering plan review 2 (findings 1-6). Borrowed `shutdown()` called off the loop thread hands the Shutdown over, then polls lock-free (2 ms, 5 s limit, never raises) until `context.is_shutdown` or the run ended, so a following `ls.shutdown()` hits `_shutdown`'s `if not self.__shutting_down` guard and does not wait on the loop; on the loop thread it emits directly without waiting. Owned mode stays non-blocking. Start hook goes in `run()`, not in `_wrap_launch_description` (launch_manager_proto's `_GroupSession` overrides that signature; it stays working, no change there). Before-start test asserts prompt return and stopped process, not "never started". `from_service` entry wait named out of scope. Colcon outcome, p ~0.01 figure, borrowed test threads and step 4 sentence corrected. New README-pattern test. Prototype run: fully non-blocking 0 of 6 processes completed (all hit 40 s bound), bounded wait 6 of 6; loop-thread self-call and closed-loop branches only read.
+
+## Plan Review
+**Status**: complete
+**When**: 2026-12-02 09:13 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: ready
+
+**Issue**: #6 — test_echo_and_shutdown can hang forever: LaunchSession.run() does not return after a short-lived process exits
+**Plan**: `.agent/work-plans/issue-6/plan.md` at `c955b70`
+**Branch**: `feature/issue-6`
+**Serves**: none (project has no goals or design document written down)
+
+Third review, of the second revision. The hand-over (`call_soon_threadsafe` + `emit_event_sync`) and the hang guard were confirmed by the second review and are not redone. Checked by running here: a scratch prototype of the plan's borrowed-mode `shutdown()` (steps 1-3 of the Design, with counters), against jazzy launch 3.4.13 through the package worktree's `env.sh`, every process under `timeout -k 5 40..60` and every batch under `timeout -k 10 280..290`. Nothing in the repository was changed; the scratch files are removed.
+
+### Evaluation
+
+| Dimension | Verdict | Notes |
+|---|---|---|
+| Scope | Good | Same four files; single PR. |
+| Issue alignment | Good | Both owner directions are carried out as stated: owned `shutdown()` non-blocking, borrowed `shutdown()` off the loop thread waits (bounded, lock-free) until the service has taken the shutdown. The late `ls.shutdown()` the owner asked this review to check is harmless (below). |
+| File targeting | Good | Right files. `launch_manager_proto` correctly left read-only. |
+| Consequences | Good | Manager claims hold. The README API row for the new `timeout=` keyword is not named in step 5 (finding 3). |
+| Principle alignment | Needs work (minor) | Test what breaks: the stuck-loop test as described would pass without reaching the expiry, and the closed-loop branch is said to be tested but no test is listed (findings 1, 2). Both are test-design notes an implement pass can carry. |
+| ADR compliance | Good | No ADR triggered; no new dependency. |
+| ROS conventions | Good | Public launch API only (`event_loop`, `context.is_shutdown`, `emit_event_sync`, `Shutdown`, `OpaqueFunction`, `EmitEvent`). |
+
+### Checked by experiment
+
+- **A late `ls.shutdown()` after the borrowed wait never waits on the loop.** README pattern (service on the main thread, worker `with from_service`, leave, random 0-20 ms delay, `ls.shutdown()`), `ls.emit_event` wrapped to count calls made during that `ls.shutdown()`:
+  - `shutdown_when_idle=False`, `echo`: 150 iterations over 5 fresh processes (a 6th was cut by the batch bound after its 30th echo, no stuck or error line). The wait returned on `is_shutdown` 150 times; the loop was still running at the `ls.shutdown()` call 40 times and had ended between the wait and the call 110 times. `emit_event` was never reached; the longest `ls.shutdown()` took 0.02 ms.
+  - Further variants, 12 iterations in each of 3 fresh processes: `shutdown_when_idle=True` with `echo` (36: the service had already left on idle before the session's `shutdown()` 18 times, the wait returned on `is_shutdown` 18 times); `sleep 30` still running at the `with` exit, with `shutdown_when_idle` False and True (36 each; loop still running at `ls.shutdown()` 26 times each, ended in between 10 times each). Every case: `emit_event` never reached, longest `ls.shutdown()` 0.024 ms, no worker stuck, no error.
+  - Read in launch_service.py: `__on_shutdown` (387-389) sets `__shutting_down` before `is_shutdown`; `_shutdown` (395-413) sets them in the same order; the only reset of `__shutting_down` is in `_prepare_run_loop`'s `finally` (223-226), together with `__loop_from_run_thread = None` under the same lock `shutdown()` takes. So `shutdown()` sees either the flag set (skips `emit_event`) or no loop (returns at line 429); there is no state in between. The invariant "is_shutdown ⇒ shutting down or loop gone" was checked at every wait return: never broken.
+- **Polling without a lock.** Both reads are plain attribute getters (`launch_context.py:90-92`, `launch_service.py:441-444`). Two extra threads read both in a tight loop through every iteration above: no exception, no broken invariant. Safe under the GIL (Python 3.12 on jazzy); a free-threaded build is out of scope.
+- **Loop-thread self-call.** `shutdown()` called from an `OnProcessStart` handler in the borrowed description (on `MainThread`): took the direct branch, returned in 0.008 ms, the service ended (rc 0); the later `with` exit and `ls.shutdown()` were immediate.
+- **Closed-loop branch.** Reachable only when the caller closes the loop: `LaunchService.run()` uses osrf_pycommon's default loop and never closes it, but `asyncio.run(ls.run_async())` does. With the service under `asyncio.run`, the run ended and the loop closed between the loop read and `call_soon_threadsafe`: `RuntimeError` caught, the `with` exit returned in 1.3 ms, nothing raised.
+- **Expiry.** Loop blocked 2 s after `from_service` returned, wait limit 0.3 s, through the `with` exit: returned after 300 ms with the warning, raised nothing; the queued `_emit_shutdown` then ended the service (rc 0, run 2.0 s). A following `ls.shutdown()` in that state blocked 1.65 s on the loop and then returned: the documented upstream exposure, as the plan says.
+- **`launch_manager_proto`** (read only): `_GroupSession._wrap_launch_description` (manager.py:89-92) returns a bare `IncludeLaunchDescription`, so `_proc_info` never gets an entry, `process_names()` (launch_testing proc_info_handler.py:48-50, 101-107) stays empty and `from_service`'s `finally` never calls `session.shutdown()`. The subclass inherits `_create_borrowed`, so the new state is set for it. It keeps working unchanged. Its own `stop_all` / `shutdown_if_running` call `LaunchService.shutdown()` directly (lines 351, 104), upstream's exposure, as the plan says. (Its comment at lines 322-323, that leaving the context early would shut the shared service down, is not true for `_GroupSession`; not ours to change.)
+- **`timeout=` keyword.** Sound as a keyword-only argument that bounds the borrowed wait and never raises. See finding 3 for what the docs must say.
+
+### Findings
+
+1. **[Test what breaks, Minor]** The stuck-loop test as described ("loop blocked by a `time.sleep` in an `OpaqueFunction`") would pass without reaching the expiry. A loop blocked by an action reached through `from_service` or `ls.emit_event(...)` also blocks that call: `emit_event`'s future completes only after the loop's next pass, which runs the sleep first. Observed: the worker's `with` exit started 2.0 s in, after the sleep, the wait returned on `is_shutdown` and no expiry happened, yet "returns in under 1 s, raises nothing" held. The test must block the loop after `from_service` has returned (for example `ls.event_loop.call_soon_threadsafe(time.sleep, 2)` from the worker, which reached the expiry here), and must assert that the expiry happened (the warning, or elapsed ≥ the limit), not only that the call was quick.
+2. **[Test what breaks, Minor]** The plan says the closed-loop `RuntimeError` branch is "covered by tests in step 3", but step 3 lists no such test. The branch works (above). Either add one (a borrowed session over a service run with `asyncio.run(ls.run_async())`, or `_create_borrowed` over a stand-in whose `event_loop` is a closed loop) or drop the claim and say the branch is read, not tested.
+3. **[Consequences, Minor]** The `timeout=` keyword is public API. Step 5 names README line 104 and the docstrings, but not what they must say about it: the README API row becomes `shutdown(*, timeout=5.0)`; the keyword applies only to a borrowed session called off the loop thread and is ignored in owned mode and on the loop thread; on expiry it warns and returns, unlike `wait_for_*`'s `timeout=`, which raises `AssertionError`; and what `None` or `0` mean (if allowed). The plan still lists the keyword itself as an open question for the owner. A class constant alone (which a test can patch) would avoid a parameter one mode ignores; that choice is the owner's, and the implementation is small either way.
+
+### Suggestions (implement pass)
+
+- A caller thread running its own asyncio loop is taken as "off the loop thread" and its loop is blocked for up to the limit by the 2 ms poll. Rare; one docstring line is enough.
+- Keep "processes may start briefly" in the docstring for the before-start case, matching the test.
+
+### Status of the second review's findings
+
+- **1 (borrowed README pattern deadlocks)**: answered. Bounded lock-free wait; README example, `test_from_service_with_running_service` and the manager unchanged; new README-pattern test. Confirmed here: a late `ls.shutdown()` never waits on the loop.
+- **2 (before-start claim)**: answered. Design and test now say the process starts briefly and is stopped; the test asserts prompt return and a stopped process.
+- **3 (colcon outcome)**: answered; step 1 matches what was observed.
+- **4 (p ~0.01, borrowed test threads)**: answered; no probability claimed, service on the main thread.
+- **5 (step 4 fragment)**: answered.
+- **6 (`from_service` entry wait)**: answered; named out of scope and unchanged.
+
+None remain open.
+
+### Summary
+
+The revision carries out both owner directions, and the points the owner left to this review hold by experiment: after the borrowed wait a following `ls.shutdown()` never waits on the loop, including when the loop ends in between; the self-call, closed-loop and expiry branches behave as designed; the unlocked polling is safe. The start hook's move into `run()` keeps `launch_manager_proto` working unchanged. Ready for implementation; the three findings are test and documentation notes for the implement pass, and the `timeout=` keyword wants the owner's yes.
+
+### Recommended Actions
+
+- [ ] Stuck-loop test: block the loop after `from_service` returned, and assert the expiry happened (finding 1).
+- [ ] Add a closed-loop test or drop "covered by tests" for that branch (finding 2).
+- [ ] Document `timeout=` in the README API row and docstring: borrowed only, ignored in owned mode, warns on expiry (finding 3).
+- [ ] Owner: confirm the public `timeout=` keyword, or a class constant only (plan's open question).
