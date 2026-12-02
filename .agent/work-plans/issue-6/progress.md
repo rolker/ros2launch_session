@@ -56,3 +56,15 @@ Read from the installed launch (jazzy, `launch_service.py`), not run:
 - [ ] Make shutdown from the callback thread safe when the service is idle, shutting down or finished. Also decide what `shutdown()` called before the service starts should do (remember the request versus ignore it), because the current silent no-op can hang `run(shutdown_when_idle=False)`.
 - [ ] Add a test timeout so any future hang fails in seconds with a stack dump.
 - [ ] Add a regression test that runs several short-lived processes in a loop (including `shutdown_when_idle=False`) with a hard timeout.
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 08:27 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: host (the review's actions stay inside the issue: reproduce, guard the shutdown, time-limit the tests, add a regression test)
+**After**: issue-actions
+**Decision**: proceed
+
+The Issue Review found the issue well-scoped and in the right repository, with five open actions. All five are how the fix is done, and three are the issue's own open questions. One goes a little past the issue's text: `LaunchService.shutdown()` does nothing when the service has not started, so a `shutdown()` from the callback thread before the loop starts is lost and `run(shutdown_when_idle=False)` could hang the same way. The host reads that as the same defect (run() not returning after the callback asked for shutdown) and leaves it to the plan; it is listed for the owner's veto in the hand-back.
+
+Note: the Issue Review entry's `**When**` (12:00 -05:00) is ahead of the host clock, which read 08:26 -05:00 when it returned.
