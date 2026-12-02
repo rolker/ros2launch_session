@@ -89,9 +89,11 @@ class LaunchSession:
             # interact with the system...
     """
 
-    # How long a borrowed session's shutdown() waits, by default, for the
-    # service to take the shutdown, and how often it looks.
+    # The default of shutdown()'s ``timeout``: seconds a borrowed session
+    # waits for the service to take the shutdown. It is bound when the class
+    # is defined, so overriding it later changes nothing; pass ``timeout=``.
     _SHUTDOWN_WAIT = 5.0
+    # How often that wait looks (read at each call).
     _SHUTDOWN_POLL = 0.002
 
     def __init__(self, launch_description, *, noninteractive=True, debug=False):
