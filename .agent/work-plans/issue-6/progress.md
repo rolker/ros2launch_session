@@ -230,3 +230,20 @@ The hand-over works as designed: it ends a running service without blocking the 
 - [ ] Correct the before-start claim and test (finding 2): processes start and are then stopped, unless the plan finds and checks a way to stop them starting.
 - [ ] Correct the colcon outcome in step 1 (finding 3), drop the p ~0.01 figure and fix the borrowed test's wording (finding 4), and repair step 4's text (finding 5).
 - [ ] Say whether `from_service`'s blocking `emit_event` entry is in scope (finding 6).
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 08:55 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: plan
+**Decision**: revise
+
+The second Plan Review's verdict was needs-work. Its finding 1 went to the owner in a dialog with the evidence (the README's borrowed-mode example and `test_from_service` call `ls.shutdown()` after the session; with a non-blocking `session.shutdown()` that call hung in 10 of 10 processes; the demo's launch manager, `launch_manager_proto` in unh_marine_simulation, uses `from_service` and then the service's own `shutdown()`). His answer to "How should the plan handle a caller's own `ls.shutdown()` after a borrowed session?":
+
+"Keep the pattern working (Recommended)". The option read: a borrowed session's shutdown(), called off the loop thread, waits with a time limit and without the service lock until the service has taken the shutdown. A following ls.shutdown() then finds it already shutting down. README example, existing test and the launch manager stay as they are; a test of the pattern is added. That a late ls.shutdown() is then harmless is not yet checked; the next plan review checks it.
+
+Host decisions on the other findings, listed for the owner's veto in the hand-back:
+- Finding 2: the before-start test asserts that `run()` returns promptly and the process is stopped, not that it never starts; the docs say a process may start briefly. Keeping processes from starting is not attempted.
+- Finding 6: the unbounded wait in `from_service`'s entry call is left as it is and named in the plan as out of scope.
+- Findings 3, 4 and 5: corrected as the review says.
