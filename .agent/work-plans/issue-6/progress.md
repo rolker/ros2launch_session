@@ -151,3 +151,11 @@ The Plan Review's verdict was needs-work: the hang reproduces (about 1 run in 5)
 - Q2, "Should I look for an existing ros2/launch issue and, if there is none, draft a report for you to file?": "Search only". The option read: check whether upstream already knows, and tell you. No draft.
 
 The plan goes back to plan-task with the review's findings 1 to 7 and this direction.
+
+## Plan Authored
+**Status**: complete
+**When**: 2026-12-02 08:58 -05:00
+**By**: Claude Code Agent (claude-sonnet-5-5)
+**Plan**: `.agent/work-plans/issue-6/plan.md` at `c96701b`
+
+Revision after plan review (findings 1-7) and the owner's "non-blocking request" direction. `LaunchSession.shutdown()` no longer calls `LaunchService.shutdown()`/`emit_event()`: it hands `emit_event_sync(Shutdown)` to the loop via `call_soon_threadsafe` (public API only; checked in launch 3.4.13), a request before start is remembered under a session lock and emitted by a start-hook OpaqueFunction as an EmitEvent, and borrowed mode gets the direct hand-over. Hang guard dumps to a dup of the real stderr with exit=True (proved by a deliberately hung test); short bounded reproduction recorded on the issue; regression tests shown failing on unfixed code first; README line 104 updated definitely.
