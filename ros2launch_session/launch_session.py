@@ -34,9 +34,14 @@ from launch_testing.tools.process import ProcessProxy
 
 _SHUTDOWN_REASON = 'LaunchSession.shutdown() called'
 
-# Services on whose loop a session has queued a Shutdown event. Read and
-# written only on that service's loop thread, so it needs no lock. One run
-# per service (see LaunchSession.shutdown()), so an entry is never stale.
+# Services on which a session has queued a Shutdown event. The set is shared
+# by every service and loop in the process, but each entry is read and
+# written only on its own service's loop thread, so it needs no lock (one
+# set operation at a time, under the GIL). An entry outlives the run and
+# stays until the service is collected. That is harmless only because
+# upstream never resets ``context.is_shutdown`` either, so a session's
+# shutdown() does nothing on a later run anyway (one run per service; see
+# LaunchSession.shutdown()).
 _SHUTDOWN_QUEUED = weakref.WeakSet()
 
 
@@ -375,10 +380,10 @@ class LaunchSession:
         if (service.event_loop is not loop or service.context.is_shutdown
                 or service in _SHUTDOWN_QUEUED):
             return
-        _SHUTDOWN_QUEUED.add(service)
         service.context.emit_event_sync(
             launch.events.Shutdown(reason=_SHUTDOWN_REASON)
         )
+        _SHUTDOWN_QUEUED.add(service)
 
     def wait_for_startup(self, process, *, timeout=10):
         """
