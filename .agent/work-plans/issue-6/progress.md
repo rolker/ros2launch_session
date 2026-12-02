@@ -464,3 +464,26 @@ Cross-model: Gemini ran (EXIT=0), 6 suggestions, of substance (one merged into s
 - [x] (must-fix) The docstring promise "at most one Shutdown event is queued, so OnShutdown handlers run once" is false when an upstream shutdown source (exception path, SIGINT, a caller's bare ls.shutdown()) fires while the session's Shutdown is queued but unprocessed: an OpaqueFunction that calls the borrowed shutdown() and then raises runs OnShutdown twice (3 of 3). Mechanical fix: narrow the claim to the session's own calls and name the upstream sources; coordinating with upstream state (private `_shutdown(force_sync=True)` on the loop thread) is optional — `ros2launch_session/launch_session.py:267`
 - [x] (suggestion) `_SHUTDOWN_QUEUED` comment: entries do outlive the run (harmless only because `is_shutdown` stays set), and the set is shared across loops (per-entry single-threaded, safe under the GIL); say so, and move `.add()` after `emit_event_sync` — `ros2launch_session/launch_session.py:37`
 - [x] (suggestion) README borrowed example: wrap the `with` block in try/finally with `ls.shutdown()` in the finally, since a raise in `wait_for_startup()` otherwise leaves `ls.run(shutdown_when_idle=False)` running forever; re-wrap the long line at 114 — `README.md:93`
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-02 09:58 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Dispatch**: resumed (agent aad3a2bc151bf3006, resume 1 of 3)
+
+**Branch**: feature/issue-6 at `507c8f5`
+**Addressed**: Local Review (Pre-Push) at `7d5b769` (2026-12-02 09:55 -05:00)
+**Commits**: `f305780`, `5a1cca9`, `507c8f5`
+
+### Actions
+- [x] (must-fix) Run-once promise false against upstream shutdown paths — `ros2launch_session/launch_session.py:267`. Fixed in `f305780` with the mechanical fix: the `shutdown()` docstring now says the sessions queue at most one Shutdown between them, so their own calls alone run the OnShutdown handlers once, and names the upstream paths that queue a second one while the session's event is still queued (an exception in the launch loop, SIGINT, a bare `LaunchService.shutdown()`). `_emit_shutdown`'s summary line now says "session Shutdown event". The README makes no run-once promise (its API row says "idempotent", about calls), so it is unchanged. Upstream's private `_shutdown(force_sync=True)` was not used: the plan chose public API only.
+- [x] (suggestion) `_SHUTDOWN_QUEUED` comment and `.add()` order — `ros2launch_session/launch_session.py:37`, `:373`. Fixed in `5a1cca9`: the comment now says the set is shared by every service and loop, each entry is read and written only on its own service's loop thread, and an entry outlives the run, harmless only because upstream never resets `context.is_shutdown` (one run per service). `.add()` now follows `emit_event_sync`. No test changed behaviour: `test/test_launch_session.py` gave "26 passed" right after the move.
+- [x] (suggestion) README borrowed example without try/finally; long line — `README.md:93`, `:114`. Fixed in `507c8f5`: the worker wraps the `with` block in `try`/`finally: ls.shutdown()`. The paragraph after it says that when `wait_for_startup()` raises, the context exit calls nothing and the `finally` stops the service with a bare `ls.shutdown()`, which avoids the upstream hazard unless something else (SIGINT, a launch-loop exception) is stopping the service at that moment. The 113-character line is re-wrapped; the only lines over 80 left are the API table rows. `test_from_service_readme_pattern_repeated` mirrors the example, so its worker takes the same `try`/`finally` shape, with an unchanged success path. `test_from_service_with_running_service` already had a `finally: ls.shutdown()`.
+
+### Verification (at `507c8f5`)
+- `cd <package worktree> && timeout -k 10 300 ./test.sh --parallel-workers 1`: rc 0, "Summary: 29 tests, 0 errors, 0 failures, 0 skipped", no fork warnings.
+- Fresh-process runs, each `timeout -k 5 <per-run> python3 -m pytest -q -p no:cacheprovider <test>`, whole batch under `timeout -k 10 500`:
+  - `test_echo_and_shutdown` (40 s per run): "TOTAL runs=10 passes=10 hangs=0 other=0"
+  - `test_readme_on_ready_pattern_shuts_down_once` (80 s per run): "TOTAL runs=10 passes=10 hangs=0 other=0"
+  - `test_borrowed_sessions_shut_down_once` (40 s per run): "TOTAL runs=10 passes=10 hangs=0 other=0"
+- `ament_flake8` and `ament_pep257` on the changed code: "No problems found". The repository has no pre-commit config or git hooks, so the commits ran none and none were bypassed. Scratch files were removed.
