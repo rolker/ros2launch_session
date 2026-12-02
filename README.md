@@ -59,6 +59,13 @@ The `on_ready` callback runs on a background thread while `run()` blocks
 the main thread (a `LaunchService` requirement). When the callback returns
 or raises, the session shuts down automatically.
 
+In this mode `shutdown()` only asks: it hands a `Shutdown` event to the
+launch service's loop and returns before the event is processed. `run()`
+returning is what tells you the session has ended. A `shutdown()` made
+before `run()` starts the loop is remembered and ends the run as soon as it
+starts; processes in the description may still start briefly and are then
+stopped.
+
 ### External service mode
 
 If you already have a `LaunchService` running (e.g., in a test harness),
@@ -95,13 +102,28 @@ ls.run(shutdown_when_idle=False)
 
 On context exit, any processes still running are shut down automatically.
 
+In this mode `shutdown()` (also the one the context exit calls) waits until
+the service has taken the shutdown, at most `timeout` seconds (default 5),
+so the `ls.shutdown()` that follows in the example returns without waiting
+on the loop. If the limit expires (the service's loop is blocked), it logs a
+warning and returns; unlike the `wait_for_*` methods it does not raise.
+Called on the service's own loop thread (from an event handler or an
+`OpaqueFunction`), it does not wait. If the service is not running, it does
+nothing.
+
+A bare `LaunchService.shutdown()` called from another thread, without a
+session's `shutdown()` before it (or after one whose wait expired), keeps an
+upstream `launch` hazard: it can block for good on a loop that is already
+leaving. Prefer the session's `shutdown()`. In an owned session's `on_ready`
+callback, use `session.shutdown()`, not `session.launch_service.shutdown()`.
+
 ## API
 
 | Method | Description |
 |--------|-------------|
 | `LaunchSession(ld, *, noninteractive=True, debug=False)` | Create a session that owns its own `LaunchService` |
 | `run(on_ready=None, *, shutdown_when_idle=True)` | Run the session, blocking until completion |
-| `shutdown()` | Trigger clean shutdown (thread-safe, idempotent) |
+| `shutdown(*, timeout=5.0)` | Trigger clean shutdown (thread-safe, idempotent). Owned session: returns before the shutdown is processed; `timeout` is ignored. Borrowed session, off the loop thread: waits up to `timeout` seconds (`0` = no wait) for the service to take it, then warns and returns, never raises. A negative, non-finite or non-numeric `timeout` raises |
 | `wait_for_startup(process, *, timeout=10)` | Block until a process starts |
 | `wait_for_shutdown(process, *, timeout=10)` | Block until a process exits |
 | `wait_for_output(expected, *, process=None, timeout=10, stream='stderr')` | Block until output appears |

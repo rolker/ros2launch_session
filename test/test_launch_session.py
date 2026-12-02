@@ -353,8 +353,14 @@ def test_borrowed_shutdown_stuck_loop_expires(caplog):
             session.shutdown(timeout=0.3)
             result['elapsed'] = time.monotonic() - start
 
-    with caplog.at_level(logging.WARNING):
+    # launch's loggers do not propagate to the root logger, so listen on ours
+    # directly (after LaunchService() has reset launch's logger handlers).
+    logger = logging.getLogger('ros2launch_session')
+    logger.addHandler(caplog.handler)
+    try:
         _run_service_with_worker(ls, worker)
+    finally:
+        logger.removeHandler(caplog.handler)
 
     assert 0.3 <= result['elapsed'] < 1.5
     assert any(

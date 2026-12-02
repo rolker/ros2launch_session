@@ -14,17 +14,46 @@
 
 """Managed ROS 2 launch sessions for reliable startup, monitoring, and shutdown."""
 
+import asyncio
 import contextlib
+import math
+import numbers
 import threading
+import time
 
 import launch
 import launch.actions
 import launch.event_handlers
 import launch.events
+import launch.logging
 
 from launch_testing.io_handler import ActiveIoHandler
 from launch_testing.proc_info_handler import ActiveProcInfoHandler
 from launch_testing.tools.process import ProcessProxy
+
+_SHUTDOWN_REASON = 'LaunchSession.shutdown() called'
+
+
+def _check_timeout(timeout):
+    """Return ``timeout`` as a float, or raise if it is not a finite number >= 0."""
+    if isinstance(timeout, bool) or not isinstance(timeout, numbers.Real):
+        raise TypeError(
+            'timeout must be a number of seconds, got {!r}'.format(timeout)
+        )
+    timeout = float(timeout)
+    if not math.isfinite(timeout) or timeout < 0:
+        raise ValueError(
+            'timeout must be a finite number >= 0, got {!r}'.format(timeout)
+        )
+    return timeout
+
+
+def _running_loop():
+    """Return the asyncio loop running in this thread, or None."""
+    try:
+        return asyncio.get_running_loop()
+    except RuntimeError:
+        return None
 
 
 class LaunchSession:
@@ -54,6 +83,11 @@ class LaunchSession:
             # interact with the system...
     """
 
+    # How long a borrowed session's shutdown() waits, by default, for the
+    # service to take the shutdown, and how often it looks.
+    _SHUTDOWN_WAIT = 5.0
+    _SHUTDOWN_POLL = 0.002
+
     def __init__(self, launch_description, *, noninteractive=True, debug=False):
         """
         Create a managed launch session.
@@ -71,6 +105,7 @@ class LaunchSession:
 
         self._callback_error = None
         self._has_run = False
+        self._init_shutdown_state(started=False)
 
         self._wrapped_ld = self._wrap_launch_description(launch_description)
 
@@ -84,8 +119,22 @@ class LaunchSession:
         session._owns_service = False
         session._callback_error = None
         session._has_run = False
+        session._init_shutdown_state(started=True)
         session._wrapped_ld = None
         return session
+
+    def _init_shutdown_state(self, *, started):
+        """
+        Set up the state shutdown() uses.
+
+        ``_shutdown_lock`` guards only the two flags and is never held across a
+        call into ``launch``. ``_started`` is True once the owned service's loop
+        has started processing (always True for a borrowed session).
+        ``_shutdown_requested`` remembers a shutdown() made before that.
+        """
+        self._shutdown_lock = threading.Lock()
+        self._started = started
+        self._shutdown_requested = False
 
     def _wrap_launch_description(self, launch_description):
         """
@@ -137,6 +186,10 @@ class LaunchSession:
         :param shutdown_when_idle: If True (default), the launch service shuts
             down when all processes have exited.
         :returns: The launch service exit code.
+
+        A ``shutdown()`` made before ``run()`` (or before the service's loop
+        starts) is remembered: the run ends as soon as it starts. Processes in
+        the description may still start briefly; they are then stopped.
         """
         if not self._owns_service:
             raise RuntimeError(
@@ -151,6 +204,12 @@ class LaunchSession:
             )
         self._has_run = True
 
+        # The start hook comes first, so it runs before the description.
+        self._launch_service.include_launch_description(
+            launch.LaunchDescription([
+                launch.actions.OpaqueFunction(function=self._on_loop_start),
+            ])
+        )
         self._launch_service.include_launch_description(self._wrapped_ld)
 
         if on_ready is not None:
@@ -177,14 +236,118 @@ class LaunchSession:
         finally:
             self.shutdown()
 
-    def shutdown(self):
+    def _on_loop_start(self, context):
+        """
+        Start hook of an owned session; runs on the loop thread.
+
+        Marks the session started and, if a shutdown() came before, returns
+        the Shutdown event as an action for the loop to emit.
+        """
+        with self._shutdown_lock:
+            self._started = True
+            requested = self._shutdown_requested
+        if requested:
+            return [launch.actions.EmitEvent(
+                event=launch.events.Shutdown(reason=_SHUTDOWN_REASON)
+            )]
+        return None
+
+    def shutdown(self, *, timeout=_SHUTDOWN_WAIT):
         """
         Shut down the launch session.
 
-        Thread-safe. Triggers LaunchService's existing SIGINT → SIGTERM → SIGKILL
-        escalation for all managed processes. Idempotent.
+        Thread-safe and idempotent. Hands a ``Shutdown`` event to the launch
+        service's loop, which starts LaunchService's SIGINT → SIGTERM → SIGKILL
+        escalation for all managed processes. It never calls
+        ``LaunchService.shutdown()`` and never holds the service's lock, so it
+        cannot deadlock against a loop that is leaving.
+
+        **Owned session** (``run()``): returns at once, before the event is
+        processed. To know the session has ended, use ``run()``'s return (or
+        ``wait_for_shutdown()`` on a process). A shutdown() before the loop
+        starts is remembered and ends the run as soon as it starts; processes
+        may start briefly and are then stopped. After ``run()`` has returned
+        it does nothing. ``timeout`` is ignored.
+
+        **Borrowed session** (``from_service()``): nothing happens if the
+        service is not running. Called on the service's loop thread (from an
+        event handler or ``OpaqueFunction``), it queues the event and returns
+        without waiting. Called from any other thread, it waits up to
+        ``timeout`` seconds until the service has taken the shutdown (or its
+        run has ended), so a following ``launch_service.shutdown()`` from that
+        thread returns without waiting on the loop. If the limit expires
+        (the loop is blocked), it logs a warning and returns; unlike the
+        ``wait_for_*`` methods it does not raise. The event stays queued and
+        is processed when the loop frees up. A thread running its own asyncio
+        loop counts as "another thread": that loop is blocked during the wait.
+
+        :param timeout: Keyword-only. Seconds a borrowed session waits for the
+            service to take the shutdown (default 5); ``0`` means do not wait.
+            Must be a finite number >= 0.
+        :raises TypeError: If ``timeout`` is not a number.
+        :raises ValueError: If ``timeout`` is negative or not finite.
         """
-        self._launch_service.shutdown()
+        timeout = _check_timeout(timeout)
+        service = self._launch_service
+
+        if self._owns_service:
+            with self._shutdown_lock:
+                if not self._started:
+                    self._shutdown_requested = True
+                    return
+            self._hand_over(service.event_loop)
+            return
+
+        loop = service.event_loop
+        if loop is None:
+            return
+        if _running_loop() is loop:
+            # On the loop thread: never wait on ourselves.
+            self._emit_shutdown(loop)
+            return
+        if not self._hand_over(loop) or timeout == 0:
+            return
+
+        # Wait without any lock until the loop has taken the Shutdown (it sets
+        # the service's shutting-down flag, then context.is_shutdown) or the
+        # run has ended.
+        context = service.context
+        deadline = time.monotonic() + timeout
+        while not context.is_shutdown and service.event_loop is loop:
+            if time.monotonic() >= deadline:
+                launch.logging.get_logger('ros2launch_session').warning(
+                    'LaunchSession.shutdown(): the launch service did not take '
+                    'the shutdown within {} s (is its loop blocked?); returning '
+                    'without waiting further'.format(timeout)
+                )
+                return
+            time.sleep(self._SHUTDOWN_POLL)
+
+    def _hand_over(self, loop):
+        """
+        Schedule ``_emit_shutdown`` on ``loop`` without waiting.
+
+        :returns: False if there is no loop or it is closed, else True.
+        """
+        if loop is None:
+            return False
+        try:
+            loop.call_soon_threadsafe(self._emit_shutdown, loop)
+        except RuntimeError:
+            # The loop is closed: the run that used it has ended.
+            return False
+        return True
+
+    def _emit_shutdown(self, loop):
+        """Queue a Shutdown event; runs on the service's loop thread."""
+        service = self._launch_service
+        # A callback that lands after its run ended may run at the start of a
+        # later run on the same (reused) loop; the identity check drops it.
+        if service.event_loop is not loop or service.context.is_shutdown:
+            return
+        service.context.emit_event_sync(
+            launch.events.Shutdown(reason=_SHUTDOWN_REASON)
+        )
 
     def wait_for_startup(self, process, *, timeout=10):
         """
@@ -258,7 +421,10 @@ class LaunchSession:
         a new one). The launch description is injected via ``emit_event()`` and
         the session is yielded for interaction.
 
-        On context exit, calls ``shutdown()`` if processes are still running.
+        On context exit, calls ``shutdown()`` (with its default ``timeout``) if
+        the session started any process. Off the loop thread that waits until
+        the service has taken the shutdown, so a following
+        ``launch_service.shutdown()`` is safe.
 
         :param launch_service: A LaunchService instance (caller is responsible
             for running it, typically on another thread).
