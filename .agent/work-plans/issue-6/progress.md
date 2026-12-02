@@ -438,3 +438,29 @@ Cross-model: Gemini ran (EXIT=0), 6 suggestions, of substance (two kept, one mer
 
 ### Open
 - The README borrowed example has no `try/finally` around the `with` block: if `wait_for_startup()` raises, `ls.shutdown()` is not reached and `ls.run()` keeps running. Same on origin/jazzy; not in this round's findings, so not changed.
+
+## Local Review (Pre-Push)
+**Status**: complete
+**When**: 2026-12-02 09:55 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: changes-requested
+**Dispatch**: resumed (agent a4a6c850b3ea79689, resume 1 of 3)
+
+**Branch**: feature/issue-6 at `7d5b769`
+**Base**: origin/jazzy
+**Depth**: Deep (reason: 200+ changed lines on the whole diff; fix round classified as a first review)
+**Must-fix**: 1 | **Suggestions**: 2
+**Round**: 2 | **Ship**: recommended — round 2: 1 mechanical must-fix (prev 1), not rising; fix and ship
+
+Verified: `cd <package worktree> && timeout -k 10 300 ./test.sh --parallel-workers 1`: rc 0, "Summary: 29 tests, 0 errors, 0 failures, 0 skipped", no fork warnings. Bounded experiment (`timeout -k 10 120`) on the dedup set: a pre-start shutdown() ends the run with 1 OnShutdown call and rc 0 in 5 of 5 runs for each of shutdown_when_idle False and True; two borrowed sessions requesting while the loop is blocked (event queued, not processed) gave 1 call, rc 0, the waiting call returned once the loop freed (3 of 3); the WeakSet holds no strong reference (entries left only for services still referenced elsewhere). Claude adversarial: replacing the set with a never-member set made both new dedup tests fail (2 and 3 calls), so they exercise it. launch_manager_proto unaffected (`_GroupSession` never calls shutdown()). Codex's finding reproduced: branch 2 OnShutdown calls in 3 of 3 runs; origin/jazzy hangs in the same scenario (cut at 90 s), so not a regression against the base.
+
+Round 1 findings: all six closed (dedup of the session's own requests, one-run-per-service docs, guard off for linter tests, worker-error fallback, timeout comment, README context exit).
+
+Host's open question: the README borrowed example's missing try/finally belongs in this pull request as a suggestion (this PR rewrote the paragraph after it and now describes the raise path); not must-fix, origin/jazzy has the same gap.
+
+Cross-model: Gemini ran (EXIT=0), 6 suggestions, of substance (one merged into suggestion 1, the rest dropped as minor or already documented). Codex ran (EXIT=0), short (1 finding) but substantive with its own repro, confirmed: it is the must-fix. Claude adversarial ran: no must-fix, 3 suggestions (two merged into suggestion 1, one into suggestion 2).
+
+### Findings
+- [ ] (must-fix) The docstring promise "at most one Shutdown event is queued, so OnShutdown handlers run once" is false when an upstream shutdown source (exception path, SIGINT, a caller's bare ls.shutdown()) fires while the session's Shutdown is queued but unprocessed: an OpaqueFunction that calls the borrowed shutdown() and then raises runs OnShutdown twice (3 of 3). Mechanical fix: narrow the claim to the session's own calls and name the upstream sources; coordinating with upstream state (private `_shutdown(force_sync=True)` on the loop thread) is optional — `ros2launch_session/launch_session.py:267`
+- [ ] (suggestion) `_SHUTDOWN_QUEUED` comment: entries do outlive the run (harmless only because `is_shutdown` stays set), and the set is shared across loops (per-entry single-threaded, safe under the GIL); say so, and move `.add()` after `emit_event_sync` — `ros2launch_session/launch_session.py:37`
+- [ ] (suggestion) README borrowed example: wrap the `with` block in try/finally with `ls.shutdown()` in the finally, since a raise in `wait_for_startup()` otherwise leaves `ls.run(shutdown_when_idle=False)` running forever; re-wrap the long line at 114 — `README.md:93`
