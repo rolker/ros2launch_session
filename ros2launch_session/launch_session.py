@@ -265,8 +265,13 @@ class LaunchSession:
         Thread-safe and idempotent. Hands a ``Shutdown`` event to the launch
         service's loop, which starts LaunchService's SIGINT → SIGTERM → SIGKILL
         escalation for all managed processes. However often it is called,
-        from however many sessions on one service, at most one ``Shutdown``
-        event is queued, so ``OnShutdown`` handlers run once. It never calls
+        from however many sessions on one service, the sessions queue at most
+        one ``Shutdown`` event between them, so these calls alone run the
+        ``OnShutdown`` handlers once. Upstream's own shutdown paths do not
+        know about that event: if one fires while it is still queued (an
+        exception in the launch loop, SIGINT, or a bare
+        ``LaunchService.shutdown()``), it queues a second ``Shutdown`` and
+        the handlers run twice. It never calls
         ``LaunchService.shutdown()`` and never holds the service's lock, so it
         cannot deadlock against a loop that is leaving.
 
@@ -355,7 +360,7 @@ class LaunchSession:
 
     def _emit_shutdown(self, loop):
         """
-        Queue a Shutdown event, at most one per service; runs on its loop thread.
+        Queue a session Shutdown event, one per service; runs on its loop thread.
 
         Skips when ``loop`` is no longer the service's loop (the run that
         scheduled this call has ended), when the service is already shutting
