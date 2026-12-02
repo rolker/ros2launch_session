@@ -287,6 +287,13 @@ class LaunchSession:
         is processed when the loop frees up. A thread running its own asyncio
         loop counts as "another thread": that loop is blocked during the wait.
 
+        **One run per service.** A borrowed session works with the service's
+        first run only; give each run a new ``LaunchService``. Upstream
+        ``launch`` never resets ``context.is_shutdown`` after a run, so on a
+        second run of the same service shutdown() sees a service that is
+        already shutting down and does nothing (and upstream refuses to start
+        processes on such a run anyway).
+
         :param timeout: Keyword-only. Seconds a borrowed session waits for the
             service to take the shutdown (default 5); ``0`` means do not wait.
             Must be a finite number >= 0.
@@ -350,7 +357,9 @@ class LaunchSession:
 
         Skips when ``loop`` is no longer the service's loop (the run that
         scheduled this call has ended), when the service is already shutting
-        down, or when a session has already queued a Shutdown on it: that
+        down (which also covers a late call landing in a re-run that reuses
+        the loop: ``is_shutdown`` stays set after a run, hence one run per
+        service), or when a session has already queued a Shutdown on it: that
         event stays in the queue and the loop processes it before it can go
         idle and end, so a second one would only run the OnShutdown handlers
         twice.
@@ -440,6 +449,10 @@ class LaunchSession:
         the session started any process. Off the loop thread that waits until
         the service has taken the shutdown, so a following
         ``launch_service.shutdown()`` is safe.
+
+        Use a service for one run only (see ``shutdown()``): upstream never
+        resets ``context.is_shutdown``, so on a second run of the same service
+        the session's shutdown() does nothing and no process starts.
 
         :param launch_service: A LaunchService instance (caller is responsible
             for running it, typically on another thread).

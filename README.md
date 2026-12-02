@@ -111,6 +111,12 @@ Called on the service's own loop thread (from an event handler or an
 `OpaqueFunction`), it does not wait. If the service is not running, it does
 nothing.
 
+Use a `LaunchService` for one run only; create a new one for each run.
+Upstream `launch` never resets `context.is_shutdown` after a run, so on a
+second run of the same service a session's `shutdown()` sees a service that
+is already shutting down and does nothing, and upstream refuses to start
+processes on that run anyway.
+
 A bare `LaunchService.shutdown()` called from another thread, without a
 session's `shutdown()` before it (or after one whose wait expired), keeps an
 upstream `launch` hazard: it can block for good on a loop that is already
