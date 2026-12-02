@@ -564,3 +564,21 @@ The Integrated Review for pull request 7 has one open finding, a suggestion: `RE
 - [x] (suggestion) README raise-path condition — `README.md:115`. Fixed in `87ed635`: the sentence now reads "If `wait_for_startup()` raises and no process of the session started, the context exit calls nothing; the `finally` still stops the service, with a bare `ls.shutdown()`." The rest of the paragraph already follows from that condition and is unchanged. The `from_service()` docstring has no such sentence; its "If the session started no process, nothing is called" already states the correct condition, so it is unchanged.
 
 README-only change, so no test run (per the host's direction). The repository has no pre-commit config or git hooks, so the commit ran none and none was bypassed.
+
+## Local Review
+**Status**: complete
+**When**: 2026-12-02 10:04 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Verdict**: approved
+**Dispatch**: resumed (agent a4a6c850b3ea79689, resume 3 of 3)
+
+**PR**: #7 at `b21e567`
+**Depth**: Deep (reason: 200+ changed lines on the whole diff; this pass scoped by the host to the one README commit since the round 3 approval)
+**Must-fix**: 0 | **Suggestions**: 0
+
+Scope: commit `87ed635`, the only change since the round 3 approval at `9493b32`; the rest of `9493b32..b21e567` is records under `.agent/work-plans/issue-6/`. PR head `b21e567` equals the local HEAD. The new sentence ("If `wait_for_startup()` raises and no process of the session started, the context exit calls nothing") matches the code: `from_service`'s exit calls `shutdown()` only when `process_names()` is non-empty (`ros2launch_session/launch_session.py:488-489`). It closes the round 3 suggestion at `README.md:115`. No test run: README-only change. PR 7 has no review comments yet.
+
+Cross-model: Gemini skipped by the host: one README sentence; the cross-model cold read of the final diff follows at the pre-merge point. Codex skipped by the host: one README sentence; the cross-model cold read of the final diff follows at the pre-merge point.
+
+### Findings
+- [ ] No issues found. LGTM.
