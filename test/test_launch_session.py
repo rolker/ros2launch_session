@@ -356,10 +356,12 @@ def test_from_service_readme_pattern_repeated():
         ])
 
         def worker(ls=ls, ld=ld):
-            with LaunchSession.from_service(ls, ld) as session:
-                session.wait_for_shutdown('echo', timeout=10)
-            session.shutdown()
-            ls.shutdown()
+            try:
+                with LaunchSession.from_service(ls, ld) as session:
+                    session.wait_for_shutdown('echo', timeout=10)
+                session.shutdown()
+            finally:
+                ls.shutdown()
 
         _run_service_with_worker(ls, worker)
 

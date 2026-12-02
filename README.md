@@ -91,10 +91,13 @@ ld = launch.LaunchDescription([
 
 # Use from_service() on a worker thread while ls.run() blocks the main thread
 def worker():
-    with LaunchSession.from_service(ls, ld) as session:
-        session.wait_for_startup('listener')
-        # ... interact ...
-    ls.shutdown()
+    try:
+        with LaunchSession.from_service(ls, ld) as session:
+            session.wait_for_startup('listener')
+            # ... interact ...
+    finally:
+        # Reached even when wait_for_startup() raises, so ls.run() returns
+        ls.shutdown()
 
 threading.Thread(target=worker, daemon=True).start()
 ls.run(shutdown_when_idle=False)
@@ -109,10 +112,14 @@ In this mode `shutdown()` waits until the service has taken the shutdown,
 at most `timeout` seconds (default 5), so an `ls.shutdown()` after it, from
 the same thread, returns without waiting on the loop. In the example that
 holds when the context exit called `shutdown()`, that is when the session
-started a process (`wait_for_startup()` raises otherwise, and `ls.shutdown()`
-is not reached). Where a session may have started nothing, call
-`session.shutdown()` yourself before `ls.shutdown()`. If the limit expires (the service's loop is blocked), it logs a
-warning and returns; unlike the `wait_for_*` methods it does not raise.
+started a process. If `wait_for_startup()` raises, the session started
+nothing and the context exit calls nothing; the `finally` still stops the
+service, with a bare `ls.shutdown()`. Unless something else (SIGINT, an
+exception in the launch loop) is stopping the service at that moment, that
+call does not meet the hazard described below. Where that matters, call
+`session.shutdown()` yourself before `ls.shutdown()`. If the limit expires
+(the service's loop is blocked), it logs a warning and returns; unlike the
+`wait_for_*` methods it does not raise.
 Called on the service's own loop thread (from an event handler or an
 `OpaqueFunction`), it does not wait. If the service is not running, it does
 nothing.
