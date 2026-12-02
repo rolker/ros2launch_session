@@ -549,3 +549,18 @@ The PR has no reviews or comments, and the repository has no `.github/workflows`
 **Decision**: address
 
 The Integrated Review for pull request 7 has one open finding, a suggestion: `README.md:115` says "If `wait_for_startup()` raises, the session started nothing", which holds only for the example's single process. The context exit calls `session.shutdown()` if any process of the session started. Fix: "if `wait_for_startup()` raises and no process of the session started". CI: none (the repository has no workflow). Reviews-read: none.
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-02 10:03 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+**Dispatch**: resumed (agent aad3a2bc151bf3006, resume 2 of 3)
+
+**PR**: #7 at `87ed635`
+**Addressed**: Integrated Review at `5162d71` (2026-12-02 10:03 -05:00)
+**Commits**: `87ed635`
+
+### Actions
+- [x] (suggestion) README raise-path condition — `README.md:115`. Fixed in `87ed635`: the sentence now reads "If `wait_for_startup()` raises and no process of the session started, the context exit calls nothing; the `finally` still stops the service, with a bare `ls.shutdown()`." The rest of the paragraph already follows from that condition and is unchanged. The `from_service()` docstring has no such sentence; its "If the session started no process, nothing is called" already states the correct condition, so it is unchanged.
+
+README-only change, so no test run (per the host's direction). The repository has no pre-commit config or git hooks, so the commit ran none and none was bypassed.
