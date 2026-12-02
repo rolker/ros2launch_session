@@ -14,13 +14,59 @@
 
 """Functional tests for LaunchSession."""
 
+import asyncio
+import logging
 import threading
+import time
+import types
 
 import launch
 import launch.actions
+import launch.event_handlers
+import launch.events.process
+import osrf_pycommon.process_utils
 import pytest
 
 from ros2launch_session import LaunchSession
+
+
+def _run_service_with_worker(ls, worker, *, run=None, join_timeout=10):
+    """
+    Run ``worker`` on a thread while ``ls`` runs on the main thread.
+
+    ``LaunchService.run()`` must be called from the main thread, so borrowed
+    sessions are used from a worker thread. Re-raises the worker's error.
+
+    :param run: Callable that runs the service; defaults to
+        ``ls.run(shutdown_when_idle=False)``.
+    :returns: Whatever ``run`` returned.
+    """
+    errors = []
+
+    def target():
+        try:
+            worker()
+        except BaseException as e:  # noqa: B902 - re-raised on the main thread
+            errors.append(e)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    if run is None:
+        result = ls.run(shutdown_when_idle=False)
+    else:
+        result = run()
+    thread.join(timeout=join_timeout)
+    assert not thread.is_alive(), 'worker thread did not finish'
+    if errors:
+        raise errors[0]
+    return result
+
+
+def _idle_service():
+    """Create a LaunchService with an empty description to start from."""
+    ls = launch.LaunchService(noninteractive=True)
+    ls.include_launch_description(launch.LaunchDescription([]))
+    return ls
 
 
 def test_echo_and_shutdown():
@@ -159,3 +205,252 @@ def test_callback_error_propagation():
 
     with pytest.raises(ValueError, match='test error from callback'):
         session.run(on_ready=on_ready)
+
+
+# Regression tests for issue #6: run() and borrowed sessions must not hang on
+# shutdown, and shutdown() must never wait on a loop that is leaving.
+
+
+@pytest.mark.hang_limit(20)
+@pytest.mark.parametrize('shutdown_when_idle', [False, True])
+def test_shutdown_before_run_ends_run(shutdown_when_idle):
+    """A shutdown() before run() is remembered and ends the run promptly."""
+    ld = launch.LaunchDescription([
+        launch.actions.ExecuteProcess(cmd=['sleep', '60']),
+    ])
+    session = LaunchSession(ld)
+    session.shutdown()
+
+    start = time.monotonic()
+    session.run(shutdown_when_idle=shutdown_when_idle)
+    assert time.monotonic() - start < 10
+
+    # The process may start briefly; whatever started must have been stopped.
+    for info in session.proc_info:
+        assert isinstance(info, launch.events.process.ProcessExited), info
+
+
+@pytest.mark.hang_limit(90)
+def test_many_short_sessions():
+    """Many short-lived sessions in a row all return from run()."""
+    for i in range(20):
+        text = 'short session {}'.format(i)
+        ld = launch.LaunchDescription([
+            launch.actions.ExecuteProcess(cmd=['echo', text], output='both'),
+        ])
+        session = LaunchSession(ld)
+
+        def on_ready(s, text=text):
+            s.wait_for_output(text, timeout=10, stream='stdout')
+
+        assert session.run(on_ready=on_ready) == 0
+
+
+@pytest.mark.hang_limit(20)
+def test_shutdown_is_idempotent():
+    """shutdown() twice from the callback, and once after run(), is harmless."""
+    ld = launch.LaunchDescription([
+        launch.actions.ExecuteProcess(cmd=['sleep', '60']),
+    ])
+    session = LaunchSession(ld)
+
+    def on_ready(s):
+        s.wait_for_startup('sleep', timeout=10)
+        s.shutdown()
+        s.shutdown()
+
+    start = time.monotonic()
+    session.run(on_ready=on_ready)
+    assert time.monotonic() - start < 10
+
+    start = time.monotonic()
+    session.shutdown()
+    assert time.monotonic() - start < 0.5
+
+
+@pytest.mark.hang_limit(90)
+def test_from_service_readme_pattern_repeated():
+    """The README's borrowed pattern, ending in ls.shutdown(), never hangs."""
+    for i in range(10):
+        ls = _idle_service()
+        text = 'readme pattern {}'.format(i)
+        ld = launch.LaunchDescription([
+            launch.actions.ExecuteProcess(cmd=['echo', text], output='both'),
+        ])
+
+        def worker(ls=ls, ld=ld):
+            with LaunchSession.from_service(ls, ld) as session:
+                session.wait_for_shutdown('echo', timeout=10)
+            session.shutdown()
+            ls.shutdown()
+
+        _run_service_with_worker(ls, worker)
+
+
+def test_borrowed_shutdown_service_not_running():
+    """shutdown() on a borrowed session whose service is not running returns at once."""
+    ls = _idle_service()
+    with LaunchSession.from_service(ls, launch.LaunchDescription([])) as session:
+        start = time.monotonic()
+        session.shutdown()
+        assert time.monotonic() - start < 0.5
+
+
+@pytest.mark.hang_limit(20)
+def test_borrowed_shutdown_on_loop_thread():
+    """shutdown() called on the service's own loop thread ends the service without waiting."""
+    ls = _idle_service()
+    sleep_action = launch.actions.ExecuteProcess(cmd=['sleep', '60'])
+    ready = threading.Event()
+    holder = {}
+    calls = []
+
+    def shut_down_from_loop(info, context):
+        assert ready.wait(5)
+        start = time.monotonic()
+        holder['session'].shutdown()
+        calls.append((time.monotonic() - start, threading.current_thread()))
+
+    ld = launch.LaunchDescription([
+        launch.actions.RegisterEventHandler(
+            launch.event_handlers.OnProcessStart(
+                target_action=sleep_action, on_start=shut_down_from_loop,
+            )
+        ),
+        sleep_action,
+    ])
+
+    def worker():
+        with LaunchSession.from_service(ls, ld) as session:
+            holder['session'] = session
+            ready.set()
+            # Only the loop-thread shutdown() stops the sleep.
+            session.wait_for_shutdown('sleep', timeout=10)
+
+    _run_service_with_worker(ls, worker)
+    assert len(calls) == 1
+    elapsed, thread = calls[0]
+    assert thread is threading.main_thread()
+    assert elapsed < 0.5
+
+
+@pytest.mark.hang_limit(20)
+def test_borrowed_shutdown_stuck_loop_expires(caplog):
+    """With the loop blocked, shutdown(timeout=...) gives up after the limit and warns."""
+    ls = _idle_service()
+    ld = launch.LaunchDescription([
+        launch.actions.ExecuteProcess(cmd=['sleep', '60']),
+    ])
+    result = {}
+
+    def worker():
+        with LaunchSession.from_service(ls, ld) as session:
+            session.wait_for_startup('sleep', timeout=10)
+            # Block the loop after from_service() has returned, so only the
+            # shutdown wait meets it.
+            ls.event_loop.call_soon_threadsafe(time.sleep, 2.0)
+            start = time.monotonic()
+            session.shutdown(timeout=0.3)
+            result['elapsed'] = time.monotonic() - start
+
+    with caplog.at_level(logging.WARNING):
+        _run_service_with_worker(ls, worker)
+
+    assert 0.3 <= result['elapsed'] < 1.5
+    assert any(
+        'did not take the shutdown' in record.getMessage()
+        for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
+
+
+def test_borrowed_shutdown_on_closed_loop():
+    """shutdown() on a borrowed session whose service loop is closed returns at once."""
+    loop = asyncio.new_event_loop()
+    loop.close()
+    service = types.SimpleNamespace(
+        event_loop=loop, context=types.SimpleNamespace(is_shutdown=False),
+    )
+    session = LaunchSession._create_borrowed(service)
+
+    start = time.monotonic()
+    session.shutdown()
+    assert time.monotonic() - start < 0.5
+
+
+@pytest.mark.hang_limit(20)
+def test_borrowed_session_with_asyncio_run():
+    """A borrowed session works when the caller runs the service under asyncio.run()."""
+    ls = _idle_service()
+    ld = launch.LaunchDescription([
+        launch.actions.ExecuteProcess(
+            cmd=['echo', 'asyncio run'], output='both',
+        ),
+    ])
+    loop_closed = threading.Event()
+
+    def worker():
+        with LaunchSession.from_service(ls, ld) as session:
+            session.wait_for_shutdown('echo', timeout=10)
+        assert loop_closed.wait(10)
+        start = time.monotonic()
+        session.shutdown()
+        assert time.monotonic() - start < 0.5
+
+    previous = osrf_pycommon.process_utils.get_loop()
+
+    def run():
+        try:
+            return asyncio.run(ls.run_async(shutdown_when_idle=False))
+        finally:
+            loop_closed.set()
+            # asyncio.run() leaves no current loop; later tests need one.
+            asyncio.set_event_loop(previous)
+
+    assert _run_service_with_worker(ls, worker, run=run) == 0
+
+
+@pytest.mark.parametrize('bad, error', [
+    (-1, ValueError),
+    (float('nan'), ValueError),
+    (float('inf'), ValueError),
+    ('5', TypeError),
+    (None, TypeError),
+    (True, TypeError),
+])
+def test_shutdown_timeout_refused(bad, error):
+    """A negative, non-finite or non-numeric timeout is refused at the call."""
+    session = LaunchSession(launch.LaunchDescription([]))
+    with pytest.raises(error):
+        session.shutdown(timeout=bad)
+
+
+class _BareIncludeSession(LaunchSession):
+    """A subclass with its own wrapper, shaped like launch_manager_proto's."""
+
+    def _wrap_launch_description(self, launch_description):
+        return launch.actions.IncludeLaunchDescription(
+            launch.LaunchDescriptionSource(launch_description=launch_description)
+        )
+
+
+@pytest.mark.hang_limit(20)
+def test_subclass_with_own_wrapper():
+    """A subclass overriding _wrap_launch_description works through from_service()."""
+    ls = _idle_service()
+    included = threading.Event()
+    ld = launch.LaunchDescription([
+        launch.actions.ExecuteProcess(cmd=['echo', 'subclass'], output='both'),
+        launch.actions.OpaqueFunction(function=lambda context: included.set()),
+    ])
+
+    def worker():
+        with _BareIncludeSession.from_service(ls, ld) as session:
+            assert isinstance(session, _BareIncludeSession)
+            assert session.launch_service is ls
+            # The subclass tracks no processes; wait until the service runs
+            # the description (a shutdown before the loop starts does nothing).
+            assert included.wait(10)
+            session.shutdown()
+        ls.shutdown()
+
+    _run_service_with_worker(ls, worker)
