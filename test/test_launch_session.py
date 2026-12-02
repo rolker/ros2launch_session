@@ -268,6 +268,57 @@ def test_shutdown_is_idempotent():
     assert time.monotonic() - start < 0.5
 
 
+def _counting_on_shutdown(calls):
+    """Register an OnShutdown handler that appends each call's reason to ``calls``."""
+    return launch.actions.RegisterEventHandler(
+        launch.event_handlers.OnShutdown(
+            on_shutdown=lambda event, context: calls.append(event.reason)
+        )
+    )
+
+
+@pytest.mark.hang_limit(60)
+def test_readme_on_ready_pattern_shuts_down_once():
+    """The README's on_ready pattern runs user OnShutdown handlers once per run."""
+    for _ in range(5):
+        calls = []
+        ld = launch.LaunchDescription([
+            _counting_on_shutdown(calls),
+            launch.actions.ExecuteProcess(cmd=['sleep', '60']),
+        ])
+        session = LaunchSession(ld)
+
+        def on_ready(s):
+            s.wait_for_startup('sleep', timeout=10)
+            # The README calls shutdown() here; run() calls it again after.
+            s.shutdown()
+
+        session.run(on_ready=on_ready)
+        assert len(calls) == 1, calls
+
+
+@pytest.mark.hang_limit(20)
+def test_borrowed_sessions_shut_down_once():
+    """Two borrowed sessions on one service queue one Shutdown between them."""
+    ls = _idle_service()
+    calls = []
+    ld = launch.LaunchDescription([
+        _counting_on_shutdown(calls),
+        launch.actions.ExecuteProcess(cmd=['sleep', '60']),
+    ])
+
+    def worker():
+        with LaunchSession.from_service(ls, ld) as first:
+            first.wait_for_startup('sleep', timeout=10)
+            second = LaunchSession._create_borrowed(ls)
+            first.shutdown(timeout=0)
+            second.shutdown(timeout=0)
+            first.shutdown()
+
+    _run_service_with_worker(ls, worker)
+    assert len(calls) == 1, calls
+
+
 @pytest.mark.hang_limit(90)
 def test_from_service_readme_pattern_repeated():
     """The README's borrowed pattern, ending in ls.shutdown(), never hangs."""

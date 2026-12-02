@@ -20,6 +20,7 @@ import math
 import numbers
 import threading
 import time
+import weakref
 
 import launch
 import launch.actions
@@ -32,6 +33,11 @@ from launch_testing.proc_info_handler import ActiveProcInfoHandler
 from launch_testing.tools.process import ProcessProxy
 
 _SHUTDOWN_REASON = 'LaunchSession.shutdown() called'
+
+# Services on whose loop a session has queued a Shutdown event. Read and
+# written only on that service's loop thread, so it needs no lock. One run
+# per service (see LaunchSession.shutdown()), so an entry is never stale.
+_SHUTDOWN_QUEUED = weakref.WeakSet()
 
 
 def _check_timeout(timeout):
@@ -240,16 +246,14 @@ class LaunchSession:
         """
         Start hook of an owned session; runs on the loop thread.
 
-        Marks the session started and, if a shutdown() came before, returns
-        the Shutdown event as an action for the loop to emit.
+        Marks the session started and, if a shutdown() came before, queues
+        the Shutdown event.
         """
         with self._shutdown_lock:
             self._started = True
             requested = self._shutdown_requested
         if requested:
-            return [launch.actions.EmitEvent(
-                event=launch.events.Shutdown(reason=_SHUTDOWN_REASON)
-            )]
+            self._emit_shutdown(self._launch_service.event_loop)
         return None
 
     def shutdown(self, *, timeout=_SHUTDOWN_WAIT):
@@ -258,7 +262,9 @@ class LaunchSession:
 
         Thread-safe and idempotent. Hands a ``Shutdown`` event to the launch
         service's loop, which starts LaunchService's SIGINT → SIGTERM → SIGKILL
-        escalation for all managed processes. It never calls
+        escalation for all managed processes. However often it is called,
+        from however many sessions on one service, at most one ``Shutdown``
+        event is queued, so ``OnShutdown`` handlers run once. It never calls
         ``LaunchService.shutdown()`` and never holds the service's lock, so it
         cannot deadlock against a loop that is leaving.
 
@@ -339,12 +345,21 @@ class LaunchSession:
         return True
 
     def _emit_shutdown(self, loop):
-        """Queue a Shutdown event; runs on the service's loop thread."""
+        """
+        Queue a Shutdown event, at most one per service; runs on its loop thread.
+
+        Skips when ``loop`` is no longer the service's loop (the run that
+        scheduled this call has ended), when the service is already shutting
+        down, or when a session has already queued a Shutdown on it: that
+        event stays in the queue and the loop processes it before it can go
+        idle and end, so a second one would only run the OnShutdown handlers
+        twice.
+        """
         service = self._launch_service
-        # A callback that lands after its run ended may run at the start of a
-        # later run on the same (reused) loop; the identity check drops it.
-        if service.event_loop is not loop or service.context.is_shutdown:
+        if (service.event_loop is not loop or service.context.is_shutdown
+                or service in _SHUTDOWN_QUEUED):
             return
+        _SHUTDOWN_QUEUED.add(service)
         service.context.emit_event_sync(
             launch.events.Shutdown(reason=_SHUTDOWN_REASON)
         )
