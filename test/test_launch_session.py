@@ -15,6 +15,7 @@
 """Functional tests for LaunchSession."""
 
 import asyncio
+import functools
 import logging
 import threading
 import time
@@ -30,12 +31,36 @@ import pytest
 from ros2launch_session import LaunchSession
 
 
+def _stop_service_soon(ls, *, limit=5.0):
+    """
+    Ask ``ls`` to stop, from another thread, without waiting on its loop.
+
+    A bare ``ls.shutdown()`` from another thread can block for good on a loop
+    that is leaving (issue #6), so the request runs on the loop thread. If the
+    run has not started yet, this waits for it, at most ``limit`` seconds.
+    """
+    deadline = time.monotonic() + limit
+    while time.monotonic() < deadline:
+        loop = ls.event_loop
+        if loop is not None:
+            try:
+                loop.call_soon_threadsafe(
+                    functools.partial(ls.shutdown, force_sync=True)
+                )
+            except RuntimeError:
+                pass  # The loop is closed: the run has ended.
+            return
+        time.sleep(0.01)
+
+
 def _run_service_with_worker(ls, worker, *, run=None, join_timeout=10):
     """
     Run ``worker`` on a thread while ``ls`` runs on the main thread.
 
     ``LaunchService.run()`` must be called from the main thread, so borrowed
-    sessions are used from a worker thread. Re-raises the worker's error.
+    sessions are used from a worker thread. Re-raises the worker's error. A
+    worker that raises also stops the service, so its error surfaces instead
+    of ``run`` blocking until the hang guard ends the test process.
 
     :param run: Callable that runs the service; defaults to
         ``ls.run(shutdown_when_idle=False)``.
@@ -48,6 +73,7 @@ def _run_service_with_worker(ls, worker, *, run=None, join_timeout=10):
             worker()
         except BaseException as e:  # noqa: B902 - re-raised on the main thread
             errors.append(e)
+            _stop_service_soon(ls)
 
     thread = threading.Thread(target=target, daemon=True)
     thread.start()
