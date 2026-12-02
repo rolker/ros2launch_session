@@ -24,6 +24,12 @@ would go into pytest's capture file and be lost when the process exits).
 The default limit is ``HANG_LIMIT`` seconds per test. A test can set its own
 with ``@pytest.mark.hang_limit(seconds)``.
 
+Tests marked ``linter`` (copyright, flake8, pep257) get no guard, as before
+the guard existed. The guard's watchdog is a thread, and flake8 forks its
+workers, so with the guard armed Python warns that a multi-threaded process
+uses ``fork()``. That warning is not a real risk here (the watchdog holds
+nothing a forked child needs), but the linters do not need the guard either.
+
 Under ``colcon test`` a guard exit shows up as "[ with test failures ]",
 ``colcon test-result`` reports ``pytest.missing_result`` rather than the
 hung test's name, the stacks are in ``log/latest_test/<pkg>/stderr.log``,
@@ -63,6 +69,9 @@ def _real_stderr_fd(request):
 @pytest.fixture(autouse=True)
 def _hang_guard(request, _real_stderr_fd):
     """Dump all stacks to the real stderr and exit if the test hangs."""
+    if request.node.get_closest_marker('linter') is not None:
+        yield
+        return
     marker = request.node.get_closest_marker('hang_limit')
     limit = float(marker.args[0]) if marker is not None else HANG_LIMIT
     faulthandler.dump_traceback_later(limit, exit=True, file=_real_stderr_fd)
