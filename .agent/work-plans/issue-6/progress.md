@@ -635,3 +635,17 @@ Third triage round. My fetch again found 0 reviews, 0 conversation comments and 
 - [x] No open findings from any source at this head.
 
 ### False positives
+
+## Checkpoint
+**Status**: complete
+**When**: 2026-12-02 10:08 -05:00
+**By**: Claude Code Agent (claude-fable-5-2)
+**Decided-by**: owner
+**After**: merge
+**Decision**: merge
+
+Asked, with the decision summary in the dialog: "Merge pull request 7 into `jazzy`?" Owner's answer: "Merge".
+
+State shown to him: three plan reviews; three pre-push code review rounds (two must-fixes found and fixed); one suggestion fixed after publishing and re-reviewed; triage with nothing open; a Codex cold read with no findings, its answer short (29 s, two sentences). The repository has no CI, so every test result is a local run: "Summary: 29 tests, 0 errors, 0 failures, 0 skipped" at the last code head that changed code under test, and 20 of 20 clean fresh-process runs of `test_echo_and_shutdown`. Not checked: the SIGINT path (read, not run), launch versions other than Jazzy 3.4.13. Told: the built project11 tree needs a sync and a rebuild to pick the fix up, asked separately.
+
+Outside reviewers: Gemini ran in pre-push rounds 1 and 2 (suggestions only); Codex ran in rounds 1 and 2 (found both must-fixes) and as the cold read (no findings, short answer).
