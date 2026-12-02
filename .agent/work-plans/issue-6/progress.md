@@ -407,3 +407,34 @@ Cross-model: Gemini ran (EXIT=0), 6 suggestions, of substance (two kept, one mer
 - [x] (suggestion) `_run_service_with_worker`: a worker error before the service is stopped leaves `ls.run()` blocked until the guard kills pytest, hiding the error; add a fallback shutdown in `target()`'s except — `test/test_launch_session.py:46`
 - [x] (suggestion) `timeout=_SHUTDOWN_WAIT` is bound at def time, so overriding the class constant does not change the default though the comment implies it — `ros2launch_session/launch_session.py:86`
 - [x] (suggestion) README: context exit calls shutdown() only if the session started a process (line 103 says "any processes still running"); the "following ls.shutdown() returns without waiting" claim holds only then — `README.md:103`
+
+## Implementation
+**Status**: complete
+**When**: 2026-12-02 09:44 -05:00
+**By**: Claude Code Agent (claude-opus-5-5)
+
+**Branch**: feature/issue-6 at `2e80e69`
+**Addressed**: Local Review (Pre-Push) at `1407892` (2026-12-02 09:37 -05:00)
+**Commits**: `8031c40`, `33c9b5d`, `74edde9`, `79db820`, `3ab851e`, `2e80e69`
+
+### Actions
+- [x] (must-fix) Duplicate Shutdown events — `ros2launch_session/launch_session.py:346`. Fixed in `8031c40`. A module-level `weakref.WeakSet` of services on which a session has queued a Shutdown; `_emit_shutdown` (loop thread only, so no lock) skips when the service is in it, adds it, then queues. The pre-start request now goes through `_emit_shutdown` from the start hook instead of returning an `EmitEvent`, so all queueing has one guard. The dedup is service-level, not per session, so two borrowed sessions on one service also queue one event (base dedup was service-level too, through `LaunchService._shutdown`).
+  - Why no request is lost: the marker is set only in the same loop-thread step that puts the Shutdown in the service's queue, and only while `event_loop is loop` and `context.is_shutdown` is false. `run_async` ends only when the service is shutting down and idle, and idle needs an empty event queue, so a queued Shutdown is always processed in that run (only a cancelled or crashed run leaves it, and then the run is over). A request made while an earlier one is queued but not processed is therefore covered by that one, and a borrowed caller's wait still polls `context.is_shutdown` whether or not its own call queued. A later run: an owned session runs once (run() refuses a second call) and each new session has a new service; a re-run of a borrowed service is now documented as unsupported, and there `is_shutdown` is still set from the first run, so the old code was already a no-op and the marker changes nothing.
+  - Properties kept: no service lock taken, no wait in owned mode, the bounded lock-free wait in borrowed mode, a request before start remembered, a caller's own `ls.shutdown()` after a borrowed session returning without waiting (`test_from_service_readme_pattern_repeated` passes).
+  - Tests: `test_readme_on_ready_pattern_shuts_down_once` (README on_ready pattern, 5 runs, counts OnShutdown calls) and `test_borrowed_sessions_shut_down_once` (two borrowed sessions, `timeout=0` then a waiting call). Before the change: `timeout -k 10 120 python3 -m pytest -q -p no:cacheprovider test/test_launch_session.py -k "shuts_down_once or shut_down_once"` gave "2 failed" (2 calls and 3 calls). After: same command, "2 passed".
+- [x] (suggestion) Re-run of the same LaunchService — `ros2launch_session/launch_session.py:344`. Fixed in `33c9b5d`, docs only: "one run per service" with the reason (upstream never resets `context.is_shutdown`; upstream refuses to start processes on a re-run) in the README, the `shutdown()` and `from_service()` docstrings, and the `_emit_shutdown` docstring (a late callback landing in a re-run on a reused loop is caught by `is_shutdown`, not the identity check). No per-run state tracking; the dedup did not need it.
+- [x] (suggestion) Hang guard fork warnings — `test/conftest.py:64`. Fixed in `74edde9`: the guard is not armed for `linter`-marked tests, and the conftest docstring says so and why. No warning filter. `timeout -k 10 120 python3 -m pytest -q -p no:cacheprovider test/test_flake8.py` gave "1 passed, 16 warnings" with the previous conftest and "1 passed" with the new one; the full `./test.sh` output has no fork warning.
+- [x] (suggestion) `_run_service_with_worker` fallback — `test/test_launch_session.py:46`. Fixed in `79db820`: on a worker error, `_stop_service_soon(ls)` schedules `ls.shutdown(force_sync=True)` on the loop thread (never a bare cross-thread `LaunchService.shutdown()`), waiting at most 5 s for a loop that has not started. Shown with a temporary test (removed) whose worker raises: with the fallback "2 passed in 0.64s" (error raised by the helper); with the line removed, the guard killed pytest after 15 s ("Timeout (0:00:15)!", rc 1), the error hidden.
+- [x] (suggestion) `timeout` default vs comment — `ros2launch_session/launch_session.py:86`. Fixed in `3ab851e` by correcting the comment: the default is bound at class definition and overriding `_SHUTDOWN_WAIT` changes nothing; pass `timeout=`. Resolving at call time would need a sentinel default and would stop refusing `None` (a tested contract).
+- [x] (suggestion) README context-exit statement — `README.md:103`. Fixed in `2e80e69`: the context exit calls `shutdown()` only if the session started a process, and that shuts down the whole service; the "following `ls.shutdown()` returns without waiting" claim is stated as holding only then, with "call `session.shutdown()` yourself" for a session that may have started nothing. `from_service()` docstring matches.
+
+### Verification (fixed code at `2e80e69`)
+- `cd <package worktree> && timeout -k 10 300 ./test.sh --parallel-workers 1`: rc 0, "Summary: 29 tests, 0 errors, 0 failures, 0 skipped" (26 session tests plus copyright, flake8, pep257), no fork warnings.
+- Fresh-process runs, each `timeout -k 5 <per-run> python3 -m pytest -q -p no:cacheprovider <test>`, the whole batch under `timeout -k 10 550`:
+  - `test_echo_and_shutdown` (40 s per run): "TOTAL runs=20 passes=20 hangs=0 other=0".
+  - `test_from_service_readme_pattern_repeated` (100 s per run): "TOTAL runs=10 passes=10 hangs=0 other=0".
+- Also, under `timeout -k 10 300`: `test_readme_on_ready_pattern_shuts_down_once` 10/10, `test_borrowed_sessions_shut_down_once` 10/10, `test_many_short_sessions` 3/3, no hangs.
+- Hooks: this repository has no pre-commit config and no git hooks installed, so the commits ran none (none were skipped with --no-verify); flake8 and pep257 ran by hand on the changed code and through `./test.sh`. Scratch files were removed.
+
+### Open
+- The README borrowed example has no `try/finally` around the `with` block: if `wait_for_startup()` raises, `ls.shutdown()` is not reached and `ls.run()` keeps running. Same on origin/jazzy; not in this round's findings, so not changed.
