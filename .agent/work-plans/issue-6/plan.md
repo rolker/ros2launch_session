@@ -21,9 +21,12 @@ the same function from the caller's thread and has the same exposure. A second h
 `shutdown()` before the loop starts is a silent no-op (`__loop_from_run_thread is None`),
 which hangs `run(shutdown_when_idle=False)`.
 
-**Direction (owner, plan checkpoint): non-blocking request.** `LaunchSession.shutdown()`
-never calls `LaunchService.shutdown()` or `emit_event()`, never takes the service lock
-and never waits on the loop. It returns before the event is processed (README says so).
+**Directions (owner).** (1) Non-blocking request: `LaunchSession.shutdown()` hands the
+`Shutdown` event to the loop without waiting and without the service lock; owned mode
+(`run()`) stays that way and returns before the event is processed (README says so).
+(2) Borrowed mode keeps the README pattern (`ls.shutdown()` after the session) working: a
+borrowed `shutdown()` called off the loop thread waits, time-limited and lock-free, until
+the service has taken the shutdown.
 
 ## Design of the hand-over (checked against `/opt/ros/jazzy/.../launch/` 3.4.13)
 
@@ -55,12 +58,74 @@ call into launch), `_started`, `_shutdown_requested`.
   `_started = True`, reads `_shutdown_requested`, and returns `[EmitEvent(Shutdown(...))]`
   if set (returned as an action, so no un-awaited coroutine, review finding 4). Reading the
   flag and setting `_started` in one lock hold makes a request before start impossible to
-  lose; a request before start means no process starts (ExecuteProcess skips launch once
-  `context.is_shutdown`).
-- **Borrowed mode** (`from_service`): in scope, same exposure. `_started = True` from
-  creation, no start hook (the shared wrapper takes a flag), so `shutdown()` goes straight
-  to the loop hand-over; if the caller's service is not running it does nothing, as today.
-  No remembered request that could fire later or stay forever.
+  lose; a request before start does NOT keep processes from starting (the hook only queues the event, and the
+  description is visited before it is processed): they start briefly and are stopped at once.
+- **Owned-mode start hook placement.** `_wrap_launch_description(self, launch_description)` is
+  overridden by a real subclass (see below), so its signature stays and the hook is not put
+  in it. `run()` includes a separate one-entity `LaunchDescription([hook])` before
+  `_wrapped_ld`. All new attributes are set in `_create_borrowed` too (it uses
+  `cls.__new__`, no `__init__`).
+- **Borrowed mode** (`from_service`): `_started = True` from creation, no start hook, no
+  remembered request. `shutdown()`:
+  1. `loop = service.event_loop`; `None` -> return (service not running; nothing to wait for).
+  2. On the loop thread (`asyncio.get_running_loop() is loop`, `RuntimeError` -> not on it):
+     call `_emit_shutdown(loop)` directly and return. It never waits on itself.
+  3. Else `loop.call_soon_threadsafe(self._emit_shutdown, loop)` (`RuntimeError` for a closed
+     loop -> return). Then poll without any lock, every 2 ms, up to a limit (class constant
+     `_SHUTDOWN_WAIT = 5.0` s, keyword `timeout=` on `shutdown()` for borrowed mode), and return as soon as
+     `service.context.is_shutdown` is true **or** `service.event_loop is not loop` (the run ended
+     first). On expiry: return silently (log a warning through `launch.logging`); never raise,
+     never hang, so a `with` exit cannot fail on it.
+  The poll takes no session lock and no service lock, so it cannot join the deadlock cycle.
+
+### Why a following `LaunchService.shutdown()` then returns without waiting on the loop
+
+Read in `/opt/ros/jazzy/lib/python3.12/site-packages/launch/launch_service.py` (3.4.13):
+- `__on_shutdown` (line 387-390), run on the loop thread when it processes our `Shutdown`:
+  `self.__shutting_down = True` then `self.__context._set_is_shutdown(True)`. Our wait ends on the
+  second, so the first is already set.
+- `_shutdown` (line 395): `if not self.__shutting_down:` guards the whole emit; with the flag
+  set it skips `emit_event()` and only repeats the two assignments (lines 412-413). It never blocks.
+- `shutdown()` (line 428-433) still takes `__loop_from_run_thread_lock` for that short, non-waiting
+  call; the loop's exit path (`_prepare_run_loop` finally, line 223) can take it right after, so
+  nothing waits on anything.
+If the wait ended because the run ended instead, `__loop_from_run_thread` is `None` and
+`shutdown()` returns at once (line 429). The one open case is the 5 s expiry (loop stuck):
+a later `ls.shutdown()` has upstream's exposure; documented.
+
+**Checked by running (this plan round):** a scratch prototype (subclass of `LaunchSession`
+overriding `shutdown()` with the step 1-3 logic, run via the worktree `env.sh`) on the README
+pattern (worker: `from_service`, wait for `echo` to exit, leave the `with`, `ls.shutdown()`;
+main thread `ls.run(shutdown_when_idle=False)`), 5 iterations per fresh process, 6 processes
+per variant, each under `timeout -k 5 40`: fully non-blocking variant 0 of 6 completed (all hit the
+40 s bound; the issue's deadlock); waiting variant 6 of 6 completed, no expiry message.
+**Only read, not run:** the loop-thread self-call branch and the closed-loop `RuntimeError`
+branch (covered by tests in step 3).
+
+### launch_manager_proto (read-only, not changed)
+
+`/home/roland/project11/simulation/src/unh_marine_simulation/launch_manager_proto/launch_manager_proto/manager.py`:
+`_GroupSession(LaunchSession)` overrides `_wrap_launch_description(self, launch_description)`
+and is used only as `_GroupSession.from_service(self._service, description)` (line ~324)
+inside a `hold()` thread. Its overridden wrapper registers no handlers, so
+`session._proc_info.process_names()` stays empty and `from_service`'s `finally` never calls
+`session.shutdown()`; the manager's own stop paths call `LaunchService.shutdown()` directly
+(`stop_all`, line ~351; `shutdown_if_running`, line ~95) and `emit_event(ShutdownProcess)`.
+So the design keeps it working: nothing it calls changes behaviour. Its bare
+`LaunchService.shutdown()` from the manager thread keeps upstream's exposure (README says so;
+not ours to fix, no change planned there). What a subclass may rely on, kept and tested:
+the `_wrap_launch_description(self, launch_description)` signature, `_create_borrowed(launch_service)`
+(classmethod, `cls.__new__`, so new state is initialised there), `_proc_info`/`_proc_output`
+and `launch_service`. Not promised: private attributes beyond these.
+
+**Owned mode, same exposure?** The callback thread's last act is `shutdown()`, and nothing in the
+package calls `LaunchService.shutdown()` afterwards, so no. A user who reaches for
+`session.launch_service.shutdown()` after `session.shutdown()` in an `on_ready` callback would hit
+it; README says to use `session.shutdown()` only. Owned mode stays per direction 1.
+
+Out of scope and unchanged: `from_service`'s entry `launch_service.emit_event(IncludeLaunchDescription)`
+waits on `future.result()` without a bound (ros2/launch#369); a borrowed service that leaves its
+loop between scheduling and running it leaves the caller waiting. Not touched here.
 
 ## Approach
 
@@ -69,69 +134,78 @@ Every command that runs this package's tests is `timeout -k 10 <s> ./test.sh ...
 loops also have a total bound. Counted parallelism only (`-j 4` style), never bare.
 
 1. **Hang guard (`test/conftest.py`)** - session-scoped fixture dups the real stderr fd
-   once, with global capture suspended: `capman = config.pluginmanager.getplugin(
-   'capturemanager')`; `with capman.global_and_fixture_disabled(): fd = os.dup(2)`. An
-   autouse function fixture calls `faulthandler.dump_traceback_later(limit, exit=True,
-   file=<that fd>)` and cancels after the test. Limit 30 s, or a registered marker
-   `hang_limit(seconds)` for the loop tests (marker registered in `pytest_configure`).
-   Weighing: pytest's `faulthandler_timeout` ini option is zero code and writes to the real
-   stderr, but dumps once and never ends the process, so a hang still blocks colcon for
-   hours (the actual failure); it also shares faulthandler's single timer, so a fixture
-   arming it replaces pytest's dump. The fixture ends the run. What colcon sees: pytest
-   exits rc 1 after about 30 s, stacks in the package's stderr log, no junit XML for that
-   package (a failed package, not a hung one). **Show it works**: a temporary deliberately
-   hung test (`threading.Event().wait()`) run under `timeout -k 10 60`, with `2>file`,
-   confirms the stacks are in the file and rc != 0; remove the temp test.
-2. **Reproduce, short and bounded** - scratchpad script (not committed) runs
-   `test_echo_and_shutdown` as separate processes, each under `timeout -k 5 20` (a pass
-   takes ~2 s), stops after 3 hangs or 20 runs, and the whole script runs under
-   `timeout -k 10 300`. Post a signed comment on issue #6: counts, rate, the two-thread
-   stack (expected: callback thread in `LaunchService.shutdown` -> `emit_event` future, main
-   thread in `_prepare_run_loop` finally waiting on the lock). A different stack: stop and
-   ask the owner. No repro in 20: say so, still make the fix (the before-start hole is
-   demonstrable by test), claim nothing about the original hang.
-3. **Regression tests first, shown failing** (`test/test_launch_session.py`), then run
-   against the unfixed code, each under `timeout -k 10 120`, and record they fail (guard
-   exit or assertion):
-   - before-start, deterministic: `session.shutdown()` on the main thread, then `run()` of
-     `sleep 60` with `shutdown_when_idle=False`, no callback; must return in seconds.
-     Fails on unfixed code by construction (no-op, hangs).
-   - same, `shutdown_when_idle=True` plus `sleep 60`: returns promptly, `sleep` never started.
-   - deadlock loop: 20 sessions of `echo` (callback waits for output) with
-     `shutdown_when_idle=True`, `hang_limit(90)`. Statistical on unfixed code (~20 %/run, so
-     20 runs miss with p ~0.01); run it up to 3 times against the unfixed code and report.
-   - idempotence: `shutdown()` twice from the callback, and after `run()` returned (no-op,
-     no raise, no hang).
-   - borrowed: `from_service` on a service running on a thread, with the caller thread
-     calling `session.shutdown()` after the process exits, repeated 10 times; and
-     `shutdown()` on a borrowed session whose service is not running returns at once.
-4. **Fix `launch_session.py`** as in Design above
-   race by leaving `_run_callback` as is (it now cannot block).
-5. **Docs** - `run()` and `shutdown()` docstrings and README line 104 (currently "thread-safe,
-   idempotent"): say `shutdown()` is thread-safe and idempotent, returns before the event is
-   processed (use `run()`'s return or `wait_for_shutdown()` to know it finished), is remembered
-   if called before `run()` starts the loop, and does nothing in a borrowed session whose
-   service is not running.
-6. **Verify, bounded** - `timeout -k 10 300 ./test.sh` (flake8/pep257/copyright included),
-   then the step 2 script against the fixed code (same bounds), counts reported on the PR.
+   once, with global capture suspended (`capman.global_and_fixture_disabled(): fd = os.dup(2)`);
+   autouse function fixture calls `faulthandler.dump_traceback_later(limit, exit=True, file=fd)`
+   and cancels it after the test. Limit 30 s, or marker `hang_limit(seconds)` (registered in
+   `pytest_configure`). pytest's `faulthandler_timeout` is zero code but dumps once and never
+   ends the process, and shares faulthandler's single timer. What colcon sees after a guard exit
+   (checked by the plan review with `colcon test`): colcon's placeholder `build/<pkg>/pytest.xml`
+   survives; pytest's rc 1 is `TESTS_FAILED`, so colcon prints "[ with test failures ]" and
+   `--return-code-on-test-failure` exits 1; `colcon test-result` shows one error
+   `pytest.missing_result`, not the hung test's name; stacks are in
+   `log/latest_test/<pkg>/stderr.log`; later tests do not run. **Show it works**: a temporary
+   deliberately hung test (`threading.Event().wait()`) under `timeout -k 10 60` with `2>file`;
+   stacks in the file, rc != 0; remove the temp test.
+2. **Reproduce, bounded** - scratchpad script (not committed): `test_echo_and_shutdown` as separate
+   processes, each `timeout -k 5 20`; stop after 3 hangs or 20 runs; whole script
+   `timeout -k 10 300`. Post a signed comment on issue #6 with counts, rate, and the two-thread
+   stack. A different stack: stop and ask. No repro: say so, still fix, claim nothing about
+   the original hang.
+3. **Regression tests first, run against the unfixed code, each under `timeout -k 10 120`, and
+   recorded failing** (`test/test_launch_session.py`):
+   - before-start, deterministic: `session.shutdown()` on the main thread, then `run()` of `sleep 60`
+     with `shutdown_when_idle=False`, no callback; asserts `run()` returns within seconds and the
+     process is stopped (rc/exit info; not that it never started). Fails unfixed (no-op, hangs; guard).
+   - same with `shutdown_when_idle=True`.
+   - deadlock loop: 20 sessions of `echo` (callback waits for output), `hang_limit(90)`. Statistical on
+     unfixed code; run up to 3 times unfixed and report the counts; no probability is claimed.
+   - idempotence: `shutdown()` twice from the callback, and after `run()` returned (no-op).
+   - **README pattern (new), shown to exercise the hazard**: service on the main thread
+     (`LaunchService.run()` requires it), worker does `with LaunchSession.from_service(ls, ld)`,
+     waits for `echo` to exit, leaves the `with`, then calls `session.shutdown()` explicitly and
+     `ls.shutdown()`; repeated 10 times in one test, `hang_limit(90)`, join with timeout. The
+     existing `test_from_service_with_running_service` stays unchanged and covers the same
+     pattern. Evidence it fails on a fully non-blocking variant: the scratch prototype hung 6 of
+     6 fresh processes (40 s bound each); the plan records the same run of the test against a
+     temporary non-blocking `shutdown()` (edit, run under `timeout -k 10 120`, revert) in the PR.
+   - borrowed, other cases: `shutdown()` on a borrowed session whose service is not running returns
+     at once; called on the loop thread (from an `OpaqueFunction` in the borrowed description) it
+     returns without waiting and the service ends; with a stuck loop (service on the main thread
+     whose loop is blocked by a `time.sleep` in an `OpaqueFunction`) `shutdown(timeout=0.3)` returns
+     in under about 1 s and raises nothing.
+   - subclass contract: a subclass overriding `_wrap_launch_description(self, launch_description)`
+     and using `from_service` works, `shutdown()` on it does not raise (guards the manager's shape).
+4. **Fix `launch_session.py`** as in Design above: `_lock`/flags, `_emit_shutdown`, owned-mode start
+   hook in `run()` (not in the wrapper), borrowed-mode bounded wait; `_run_callback` unchanged (it
+   cannot block in owned mode).
+5. **Docs** - `run()`/`shutdown()` docstrings and README (line 104, "thread-safe, idempotent"; the
+   shutdown paragraphs; the borrowed example stays as is): `shutdown()` is thread-safe and idempotent;
+   in owned mode it returns before the event is processed (use `run()`'s return or
+   `wait_for_shutdown()`); a request before `run()` starts the loop is remembered and ends the run
+   at once, but processes may start briefly and are then stopped; in borrowed mode, off the loop
+   thread, it waits up to the time limit until the service has taken the shutdown, so a following
+   `ls.shutdown()` is safe, and on expiry returns without raising; nothing happens if the service is
+   not running; **a bare `LaunchService.shutdown()` from another thread, without a session, keeps
+   upstream's exposure** (it can block on the loop while the loop is leaving).
+6. **Verify, bounded** - `timeout -k 10 300 ./test.sh` (flake8/pep257/copyright included), then the
+   step 2 script against the fixed code (same bounds), counts on the PR. Remove scratch files.
 
 ## Files to Change
 
 | File | Change |
 |------|--------|
 | `test/conftest.py` | new: hang guard (real-stderr dump, `exit=True`), `hang_limit` marker |
-| `ros2launch_session/launch_session.py` | lock/flags, non-blocking `shutdown()`, loop-side `_emit_shutdown`, start hook for owned mode |
+| `ros2launch_session/launch_session.py` | lock/flags, non-blocking owned `shutdown()`, bounded-wait borrowed `shutdown()`, loop-side `_emit_shutdown`, start hook in `run()` |
 | `test/test_launch_session.py` | regression tests above |
-| `README.md` | line 104 and the shutdown paragraphs |
+| `README.md` | line 104 and the shutdown paragraphs; borrowed example unchanged |
 
 ## Prior Art
 
-Upstream `LaunchService.shutdown()` and `_shutdown(force_sync=True)` show the
-`emit_event_sync(Shutdown)` pattern; reused, not re-implemented. `launch_testing`'s
-`_RunnerWorker` (4-handler pattern) already taken. Timeout: pytest `faulthandler_timeout`
-and `pytest-timeout` (not installed; rosdep key exists) weighed in step 1; neither
-does both (dump to real stderr and end the process) without extra setup. The owner asked only for a
-search of ros2/launch for this deadlock, done separately by the host; no upstream report is planned.
+Upstream `LaunchService.shutdown()` and `_shutdown(force_sync=True)` show the `emit_event_sync(Shutdown)`
+pattern; reused. `launch_testing`'s `_RunnerWorker` (4-handler pattern) already taken. The
+manager's own `make_signal_handler` (queue the event directly, no lock) is the same idea.
+Timeout: `faulthandler_timeout` and `pytest-timeout` (not installed) weighed in step 1. Upstream
+search done separately by the host; no report planned.
 
 ## Serves
 
@@ -159,14 +233,16 @@ No change to the design picture (the project has no design document).
 
 | If we change... | Also update... | Included in plan? |
 |---|---|---|
-| `shutdown()` now asynchronous | docstrings, README line 104, callers expecting the event processed on return | Yes (step 5); no other callers in this repo |
+| owned `shutdown()` asynchronous | docstrings, README line 104 | Yes (step 5) |
+| borrowed `shutdown()` waits (<= limit) | README, new test; README example and `test_from_service_with_running_service` unchanged | Yes |
+| `launch_manager_proto` (subclass, sibling repo) | nothing; read-only; contract kept and tested | Yes (checked, no change) |
 | runner-side time limit | agent_workspace#643 | No, separate issue |
 
 ## Open Questions
 
-- Callers that relied on `shutdown()` returning after the Shutdown event is queued
-  (rather than just requested) in borrowed mode: none known; owner to confirm.
-- Guard limit 30 s default on a slow machine: one constant in `conftest.py`.
+- Time limit for the borrowed wait: 5 s default with a `timeout=` keyword. Owner to confirm (or say fixed).
+- Should owned mode use the same bounded wait for uniformity? Direction 1 says no; left as is.
+- Guard limit 30 s on a slow machine: one constant in `conftest.py`.
 
 ## Estimated Scope
 
